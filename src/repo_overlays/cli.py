@@ -57,7 +57,12 @@ def cmd_promote(args: argparse.Namespace) -> int:
 
 def cmd_watch(args: argparse.Namespace) -> int:
     config = _load(args)
-    watch(config, once=args.once)
+    cfg_path = getattr(args, "config", None)
+    watch(
+        config,
+        once=args.once,
+        top_config=Path(cfg_path).expanduser() if cfg_path else None,
+    )
     return 0
 
 

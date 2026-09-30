@@ -8,14 +8,15 @@ turned into a restart loop that re-ran apply_all every RestartSec.
 from __future__ import annotations
 
 import sys
+import time
 import types
 from pathlib import Path
 
 import pytest
 
-from repo_overlays.config import AppConfig, SourceConfig
-from repo_overlays.watch import _WATCH_FLAGS, watch
-from tests.conftest import make_source
+from repo_overlays.config import AppConfig, SourceConfig, load_config
+from repo_overlays.watch import _IN_CLOSE_WRITE, _WATCH_FLAGS, watch
+from tests.conftest import make_source, make_top_config
 
 
 class _StubINotify:
@@ -280,3 +281,215 @@ def test_file_moves_and_unpaired_moves_are_not_recorded(tmp: Path, monkeypatch: 
     _note_rename(_Event(1, _IN_MOVED_FROM | _IN_ISDIR, 9, "gone"), wd_paths, pending)
 
     assert not log_path().exists()
+
+
+class _Clock:
+    """Monotonic clock the test can jump, so the debounce fires without waiting."""
+
+    def __init__(self) -> None:
+        self._real = time.monotonic
+        self._offset = 0.0
+
+    def now(self) -> float:
+        return self._real() + self._offset
+
+    def jump(self, seconds: float) -> None:
+        self._offset += seconds
+
+
+class _ScriptedINotify:
+    """inotify stand-in whose reads run scripted effects and return scripted events.
+
+    Each read serves one ``(events, effect)`` pair, and an exhausted script
+    ends the watch loop the way a real interrupt would. Descriptors mirror
+    the kernel: a path already watched keeps its wd, and ``rm_watch`` forgets
+    it, which is what lets a test assert what the reload added and dropped.
+    """
+
+    def __init__(self, script: list[tuple[list, object]]) -> None:
+        self._script = list(script)
+        self.watched: list[str] = []
+        self.removed: list[str] = []
+        self._paths: dict[int, str] = {}
+        self._next_wd = 0
+
+    def add_watch(self, path: str, mask: int) -> int:
+        for wd, seen in self._paths.items():
+            if seen == path:
+                return wd
+        self._next_wd += 1
+        self._paths[self._next_wd] = path
+        self.watched.append(path)
+        return self._next_wd
+
+    def rm_watch(self, wd: int) -> None:
+        self.removed.append(self._paths.pop(wd))
+
+    def read(self, timeout: int | None = None) -> list:
+        if not self._script:
+            raise KeyboardInterrupt
+        events, effect = self._script.pop(0)
+        if effect is not None:
+            effect()
+        return events
+
+
+def _install_stub(monkeypatch: pytest.MonkeyPatch, stub: _ScriptedINotify) -> None:
+    module = types.ModuleType("inotify_simple")
+    module.INotify = lambda: stub  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "inotify_simple", module)
+
+
+def _write_close(path: Path) -> None:
+    path.write_text("probe\n")
+
+
+def test_a_source_added_while_watching_keeps_its_links_on_the_next_edit(
+    tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Start, add a source, edit elsewhere: the added source's links survive.
+
+    Regression: `watch()` applied the AppConfig it was handed for the life of
+    the process. A source registered after startup then contributed nothing to
+    the keep-set `prune` computes, so the first edit anywhere deleted every
+    link it owned (`ro:apply:watch-holds-a-stale-config`). The reload also has
+    to rebuild the watch set: without it the new source's own edit below would
+    never wake a real inotify.
+    """
+    dest = tmp / "dest"
+    dest.mkdir()
+    personal = make_source(tmp, "personal", targets={"_k": str(dest)})
+    (personal / "_k").mkdir()
+    (personal / "_k" / "a.md").write_text("a\n")
+    extra = make_source(tmp, "extra", targets={"_k": str(dest)})
+    (extra / "_k").mkdir()
+    (extra / "_k" / "b.md").write_text("b\n")
+
+    top = make_top_config(tmp, [{"name": "personal", "path": str(personal)}])
+    config = load_config(top)
+
+    state_after_add: set[str] = set()
+
+    def register_extra() -> None:
+        make_top_config(
+            tmp,
+            [
+                {"name": "personal", "path": str(personal)},
+                {"name": "extra", "path": str(extra)},
+            ],
+        )
+
+    def edit_elsewhere() -> None:
+        state_after_add.update(p.name for p in dest.iterdir())
+        (personal / "_k" / "a2.md").write_text("a2\n")
+
+    clock = _Clock()
+    monkeypatch.setattr(time, "monotonic", clock.now)
+    stub = _ScriptedINotify(
+        [
+            ([_Event(1, _IN_CLOSE_WRITE, 0, top.name)], register_extra),
+            ([], lambda: clock.jump(1.0)),
+            # The added source's own edit. A real one reaches the watcher only
+            # if the reload put a watch on the tree.
+            ([_Event(1, _IN_CLOSE_WRITE, 0, "b2.md")], lambda: _write_close(extra / "_k" / "b2.md")),
+            ([], lambda: clock.jump(1.0)),
+            ([_Event(1, _IN_CLOSE_WRITE, 0, "a2.md")], edit_elsewhere),
+            ([], lambda: clock.jump(1.0)),
+        ]
+    )
+    _install_stub(monkeypatch, stub)
+
+    with pytest.raises(KeyboardInterrupt):
+        watch(config, top_config=top)
+
+    assert str(extra) in stub.watched, "the reload watches the new source's tree"
+    assert {"a.md", "b.md", "b2.md"} <= state_after_add, "the new source is materialised"
+    assert all(
+        (dest / name).is_symlink() for name in ("a.md", "b.md", "b2.md", "a2.md")
+    ), "no edit anywhere pruned the added source's links"
+
+
+def test_a_source_removed_while_watching_loses_its_watches_and_its_links(
+    tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reload drops the watches of a source the config no longer names.
+
+    The links go with them, which is the removal path USAGE documents: the
+    source contributes nothing to the keep-set, so the next apply prunes what
+    it owned. Without the drop, a removed tree would keep waking the loop.
+    """
+    dest = tmp / "dest"
+    dest.mkdir()
+    personal = make_source(tmp, "personal", targets={"_k": str(dest)})
+    (personal / "_k").mkdir()
+    (personal / "_k" / "a.md").write_text("a\n")
+    extra = make_source(tmp, "extra", targets={"_k": str(dest)})
+    (extra / "_k").mkdir()
+    (extra / "_k" / "b.md").write_text("b\n")
+
+    top = make_top_config(
+        tmp,
+        [
+            {"name": "personal", "path": str(personal)},
+            {"name": "extra", "path": str(extra)},
+        ],
+    )
+    config = load_config(top)
+
+    clock = _Clock()
+    monkeypatch.setattr(time, "monotonic", clock.now)
+    stub = _ScriptedINotify(
+        [
+            (
+                [_Event(1, _IN_CLOSE_WRITE, 0, top.name)],
+                lambda: make_top_config(tmp, [{"name": "personal", "path": str(personal)}]),
+            ),
+            ([], lambda: clock.jump(1.0)),
+        ]
+    )
+    _install_stub(monkeypatch, stub)
+
+    with pytest.raises(KeyboardInterrupt):
+        watch(config, top_config=top)
+
+    assert str(extra) in stub.removed, "the removed source's tree is unwatched"
+    assert not (dest / "b.md").exists(), "its links are pruned, as removal means"
+    assert (dest / "a.md").is_symlink(), "the kept source's links stay"
+
+
+def test_a_failed_reload_keeps_the_previous_configuration_and_says_so(
+    tmp: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A half-typed TOML file must not disarm the watcher.
+
+    The person is still typing when the reload lands. Returning None is what
+    keeps the running configuration, and the warning is what tells the reader
+    why the edit took no effect yet.
+    """
+    from repo_overlays.watch import _reload_config
+
+    personal = make_source(tmp, "personal", targets={"_k": str(tmp / "dest")})
+    top = make_top_config(tmp, [{"name": "personal", "path": str(personal)}])
+    top.write_text("[[sources]\n")  # the file mid-edit
+
+    assert _reload_config(top) is None
+    assert "keeping the previous configuration" in capsys.readouterr().err
+
+
+def test_a_vanished_top_config_keeps_the_previous_configuration(
+    tmp: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A top-level config being replaced must not empty the source list.
+
+    Editors write the new file and rename it over the old one. Reloading in
+    the window between the two would read no sources at all, and the apply
+    that follows would prune every link on the machine.
+    """
+    from repo_overlays.watch import _reload_config
+
+    personal = make_source(tmp, "personal", targets={"_k": str(tmp / "dest")})
+    top = make_top_config(tmp, [{"name": "personal", "path": str(personal)}])
+    top.unlink()
+
+    assert _reload_config(top) is None
+    assert "is missing" in capsys.readouterr().err

@@ -637,8 +637,11 @@ $EDITOR ~/.config/repo-overlays/config.toml
 repo-overlay apply
 ```
 
-Removing a source from `config.toml` and running `apply` removes all symlinks that
-source owned (tracked via the per-destination applied-links manifest, §7).
+The `apply` is for a machine that runs no watcher. Under `repo-overlay.service` the edit is the whole procedure: the watcher re-reads `config.toml` and every source's own `config.toml` whenever one of them changes, applies with the new source list, and adds or drops its watches to match, so a new source's own edits trigger applies from then on.
+
+A re-read that fails keeps the configuration the watcher is running and prints the reason to the journal. A half-typed `config.toml` therefore neither stops the watcher nor lets the next apply prune the links the previous configuration owns. The same holds while the top-level file is missing between an editor's write and its rename over the old one.
+
+Removing a source from `config.toml` removes all symlinks that source owned (tracked via the per-destination applied-links manifest, §7).
 
 ## 7. Worktree-specific overlays
 
