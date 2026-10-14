@@ -16,7 +16,7 @@ Compose personal/team-authored Markdown guidance for AI agents (and humans readi
 
 ## 2. Concepts
 
-- **Overlay source**: A directory (typically a Git repo) holding overlays identified by keys. You can have several souce repos; they are stacked in declared order.
+- **Overlay source**: A directory (typically a Git repo) holding overlays identified by keys. You can have several source repos; they are stacked in declared order. A source is not a destination: no apply materialises an overlay into a source's own tree, even when the directory name matches one of the keys the source provides.
 - **Overlay key**: A top-level directory in a source. Two kinds:
   - *Fixed target*: Key starts with `_`. Bound to an absolute destination in the source's `config.toml`. Layout mirrors the destination 1:1.
   - *Project overlay*: Key does not start with `_`. Bound to a worktree by testing three candidates for membership in the set of key directories that exist across the sources, in order: git remote slug (`owner_repo`), the destination directory basename, then the bare remote repo name (`repo`). First match wins; the third is what makes a linked worktree resolve to its repo's key whatever its own directory is called. When none match, the key falls back to the slug (else the basename) and nothing materialises, since no source provides that key. Uses `dot_X` → `.X` rewrite at materialisation.

@@ -24,7 +24,7 @@ from .manifest import (
     write,
 )
 from .render import mark_diverged, render_hash, render_template
-from .resolve import iter_all_destinations, resolve_key_dest
+from .resolve import iter_all_destinations, resolve_key_dest, source_roots
 from .sources import SourceStack, is_tool_junk
 
 
@@ -732,6 +732,15 @@ def apply_one(path: Path, config: AppConfig) -> bool:
     if key.startswith(("_rendered", "_shared", "_template")):
         return False
 
+    if dest_root in source_roots(config):
+        # A source is not a destination. Its directory name can equal a key it
+        # provides, and key resolution falls back to the basename, so `apply
+        # <source>` materialised the source's own key into its own root: the same
+        # tree one level up, and every own-marked root is git-excluded, so a file
+        # written there reached git nowhere and materialised nowhere. Withdrawing
+        # is what cleans up a tree an older version installed.
+        return _withdraw(dest_root, "overlay source is not a destination")
+
     stack = SourceStack(config)
     # Check at least one source has this key.
     sources = _contributing_sources(key, config)
@@ -760,16 +769,22 @@ def _is_opted_out(dest_root: Path) -> bool:
     return (dest_root / SKIP_FILENAME).exists()
 
 
-def _withdraw(dest_root: Path) -> bool:
-    """Remove every link this tool installed in an opted-out destination."""
-    removed = prune(dest_root, set())
+def _withdraw(dest_root: Path, reason: str = SKIP_FILENAME) -> bool:
+    """Remove every link this tool installed in a tree it no longer serves.
+
+    The manifest check comes first because :func:`prune` writes the manifest it
+    read: on a tree that holds nothing of ours, that empty write made every
+    later apply announce a withdrawal that had already happened.
+    """
     manifest_file = dest_root / MANIFEST_FILENAME
-    if removed or manifest_file.exists():
-        print(f"Overlay skipped ({SKIP_FILENAME}) → {_fmt_path(dest_root)}")
-        if removed:
-            print(f"  withdrew: {removed}")
-        manifest_file.unlink(missing_ok=True)
-        _update_git_exclude(dest_root, [])
+    if not manifest_file.exists():
+        return False
+    removed = prune(dest_root, set())
+    print(f"Overlay skipped ({reason}) → {_fmt_path(dest_root)}")
+    if removed:
+        print(f"  withdrew: {removed}")
+    manifest_file.unlink(missing_ok=True)
+    _update_git_exclude(dest_root, [])
     return False
 
 

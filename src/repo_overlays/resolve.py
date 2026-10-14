@@ -159,22 +159,44 @@ def _iter_repo_roots(root: Path, depth: int = _MAX_SEARCH_DEPTH) -> Iterator[Pat
             yield from _iter_repo_roots(child, depth - 1)
 
 
+def source_roots(config: AppConfig) -> set[Path]:
+    """Return every path that is an overlay source's tree, not a destination.
+
+    A source resolves by the ``path`` in ``~/.config/repo-overlays/config.toml``,
+    and, while the caller stands in one of its linked worktrees, by that worktree
+    (``SourceConfig.registered_path`` then names the registered tree). Both are
+    source trees: their files are hand-authored under ``<source>/<key>`` and
+    materialise into a checkout, so neither is ever a destination.
+    """
+    roots: set[Path] = set()
+    for src in config.sources:
+        roots.add(src.path)
+        if src.registered_path is not None:
+            roots.add(src.registered_path)
+    return roots
+
+
 def iter_all_destinations(config: AppConfig) -> Iterator[tuple[str, Path, bool]]:
     """Yield ``(key, dest_root, is_fixed)`` for every known destination.
 
     Covers fixed targets + every git repo under watched_roots (depth ≤ 4) and
-    every linked worktree of those repos, wherever it is checked out.
+    every linked worktree of those repos, wherever it is checked out. A source's
+    own tree is skipped even when it sits under a watched root, because a source
+    is not a destination (:func:`source_roots`).
     """
     targets = config.unified_targets
     for key, tpath in targets.items():
         if tpath.exists():
             yield key, tpath, True
 
+    sources = source_roots(config)
     seen_tops: set[Path] = set()
     for root in config.all_watched_roots:
         for repo_root in _iter_repo_roots(root):
             for toplevel in [repo_root, *_linked_worktrees(repo_root)]:
                 if toplevel in seen_tops or not toplevel.is_dir():
+                    continue
+                if toplevel in sources:
                     continue
                 seen_tops.add(toplevel)
                 key = _resolve_project_key(toplevel, config)

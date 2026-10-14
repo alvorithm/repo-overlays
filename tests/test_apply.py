@@ -717,6 +717,119 @@ def test_skip_marker_withdraws_previously_applied_links(tmp: Path) -> None:
     assert "AGENTS.md" not in exclude, "exclude block must go too"
 
 
+# ── a source is not a destination ─────────────────────────────────────────
+
+
+def test_withdrawal_is_announced_once(tmp: Path, capsys: pytest.CaptureFixture) -> None:
+    """A tree with nothing left to withdraw is silent, and holds no manifest.
+
+    Regression: `prune` writes the manifest it read, so on a tree holding none
+    of our files that empty write left a manifest behind, and every later apply
+    announced a withdrawal that had already happened.
+    """
+    from repo_overlays.manifest import SKIP_FILENAME
+
+    src_dir = make_source(tmp, "personal")
+    project = tmp / "myproject"
+    _git_init(project)
+    (src_dir / "myproject").mkdir()
+    (src_dir / "myproject" / "AGENTS.md").write_text("guidance")
+    config = _config(SourceConfig(name="personal", path=src_dir, private=True))
+    apply_one(project, config)
+    capsys.readouterr()
+
+    (project / SKIP_FILENAME).touch()
+    apply_one(project, config)
+    assert "Overlay skipped" in capsys.readouterr().out, "the withdrawal is announced"
+
+    apply_one(project, config)
+    assert capsys.readouterr().out == "", "and announced only once"
+    assert not (project / MANIFEST_FILENAME).exists()
+
+
+def test_source_root_is_not_a_destination(tmp: Path) -> None:
+    """An apply named at a source materialises nothing there.
+
+    A source directory can carry the name of a key it provides, and key
+    resolution falls back to the directory basename, so the source used to
+    overlay itself: the same tree one level up, with every own-marked root
+    git-excluded, so a file written there reached git nowhere.
+    """
+    src_dir = make_source(tmp, "notes")
+    _git_init(src_dir)
+    (src_dir / "notes").mkdir()
+    (src_dir / "notes" / "AGENTS.md").write_text("guidance")
+    config = _config(SourceConfig(name="notes", path=src_dir, private=True))
+
+    assert apply_one(src_dir, config) is False
+    assert not (src_dir / "AGENTS.md").exists()
+    assert not (src_dir / MANIFEST_FILENAME).exists()
+
+
+def test_source_root_withdraws_what_an_older_version_installed(tmp: Path) -> None:
+    """A self-materialised source is cleaned up by the next apply.
+
+    The refusal rides on the opt-out withdrawal, so the tree an older version
+    left behind goes without anyone touching the source.
+    """
+    from repo_overlays.manifest import LinkRecord
+    from repo_overlays.manifest import write as write_manifest
+
+    src_dir = make_source(tmp, "notes")
+    _git_init(src_dir)
+    key_file = src_dir / "notes" / "AGENTS.md"
+    key_file.parent.mkdir()
+    key_file.write_text("guidance")
+    (src_dir / "AGENTS.md").symlink_to(key_file)
+    write_manifest(
+        src_dir,
+        [LinkRecord(path="AGENTS.md", source="notes", key="notes", target=str(key_file))],
+        [],
+        {"notes": str(src_dir)},
+    )
+    config = _config(SourceConfig(name="notes", path=src_dir, private=True))
+
+    assert apply_one(src_dir, config) is False
+    assert not (src_dir / "AGENTS.md").exists()
+    assert not (src_dir / MANIFEST_FILENAME).exists()
+
+
+def test_apply_all_skips_a_source_root(tmp: Path) -> None:
+    """A source under a watched root is skipped, and the key's real destination is not.
+
+    The skip is about the path, not the key: a checkout whose remote names the
+    same key still receives the overlay.
+    """
+    from repo_overlays.config import load_config
+
+    watched = tmp / "Code"
+    src_dir = make_source(watched, "notes", watched_roots=[str(watched)])
+    _git_init(src_dir)
+    (src_dir / "notes").mkdir()
+    (src_dir / "notes" / "AGENTS.md").write_text("guidance")
+
+    project = watched / "checkout"
+    _git_init(project)
+    subprocess.run(
+        ["git", "-C", str(project), "remote", "add", "origin",
+         "git@github.com:me/notes.git"],
+        check=True,
+        capture_output=True,
+    )
+    cfg_file = make_top_config(
+        tmp,
+        [{"name": "notes", "path": str(src_dir), "private": True}],
+    )
+    config = load_config(cfg_file)
+
+    apply_all(config)
+
+    assert (project / "AGENTS.md").is_symlink()
+    assert (project / "AGENTS.md").read_text() == "guidance"
+    assert not (src_dir / "AGENTS.md").exists()
+    assert not (src_dir / MANIFEST_FILENAME).exists()
+
+
 def test_manifest_holds_only_current_links(tmp: Path) -> None:
     """Re-applying after a source file is removed leaves no record behind.
 
