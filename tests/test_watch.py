@@ -280,3 +280,52 @@ def test_file_moves_and_unpaired_moves_are_not_recorded(tmp: Path, monkeypatch: 
     _note_rename(_Event(1, _IN_MOVED_FROM | _IN_ISDIR, 9, "gone"), wd_paths, pending)
 
     assert not log_path().exists()
+
+
+def test_a_changed_config_reaches_the_next_apply(
+    tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The apply a config edit triggers runs with the edited config.
+
+    Regression: the daemon applied with the config it started with, so after
+    a source was renamed in the config, the next event pruned every link of
+    the renamed source from every destination (2026-10-15, penpot-scholia).
+    """
+    import repo_overlays.watch as w
+
+    cfg = tmp / "config.toml"
+    cfg.write_text("old\n")
+    old = AppConfig(sources=[SourceConfig(name="old", path=make_source(tmp, "old"))])
+    new = AppConfig(sources=[SourceConfig(name="new", path=make_source(tmp, "new"))])
+    applied: list[list[str]] = []
+    monkeypatch.setattr(w, "apply_all", lambda c: applied.append([s.name for s in c.sources]))
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(w.time, "monotonic", lambda: float(next(clock)))
+
+    def edit_config() -> list:
+        cfg.write_text("new, longer\n")
+        return [_Event(1, 0x8, 0, "config.toml")]
+
+    reads = iter([edit_config, lambda: []])
+
+    class _Ino(_Inotify):
+        closed = False
+
+        def read(self, timeout: int | None = None) -> list:
+            step = next(reads, None)
+            if step is None:
+                raise KeyboardInterrupt
+            return step()
+
+        def close(self) -> None:
+            type(self).closed = True
+
+    module = types.ModuleType("inotify_simple")
+    module.INotify = _Ino  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "inotify_simple", module)
+
+    with pytest.raises(KeyboardInterrupt):
+        watch(old, reload=lambda: new, config_path=cfg)
+
+    assert applied == [["old"], ["new"]]
+    assert _Ino.closed, "the watch set is rebuilt from the new config"

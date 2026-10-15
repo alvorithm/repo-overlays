@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .apply import apply_all
@@ -205,10 +206,50 @@ def _note_rename(event, wd_paths: dict[int, Path], pending: dict[int, Path]) -> 
             record("rename", str(old), str(parent / event.name))
 
 
-def watch(config: AppConfig, once: bool = False) -> None:
+def _stamp(path: Path) -> tuple[int, int] | None:
+    """The (mtime, size) of the file *path* resolves to, or None when absent."""
+    try:
+        st = path.expanduser().stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _register(inotify, config: AppConfig) -> tuple[dict[int, Path], dict[int, int | None]]:
+    """Add a watch on every directory *config* names; return the wd maps."""
+    wd_paths: dict[int, Path] = {}
+    wd_budget: dict[int, int | None] = {}
+    for path, budget in _collect_watch_paths(config):
+        try:
+            # Raw mask, not a library constant: inotify_simple ≥2.0 moved
+            # ALL_EVENTS from `flags` to `masks`, and _WATCH_FLAGS is the
+            # narrower set we actually want anyway.
+            wd = inotify.add_watch(str(path), _WATCH_FLAGS)
+        except OSError:
+            continue
+        wd_paths[wd] = path
+        # One directory can arrive twice (a source that is also a watched_root)
+        # and inotify returns the same wd for both. Keep the wider budget, so
+        # the recursive claim wins over the top-level one.
+        wd_budget[wd] = _wider(wd_budget.get(wd, _TOP_LEVEL_ONLY), budget)
+    return wd_paths, wd_budget
+
+
+def watch(
+    config: AppConfig,
+    once: bool = False,
+    reload: Callable[[], AppConfig] | None = None,
+    config_path: Path = TOP_LEVEL_CONFIG,
+) -> None:
     """Watch all sources and watched_roots; re-apply on changes.
 
     With ``once=True``: apply once and exit (for systemd ExecStart).
+
+    With *reload*, a change to *config_path* is read before the apply it
+    triggers, and the watch set is rebuilt from the new config. Applying with
+    the config the daemon started with would prune every link of a source
+    added or renamed since: the manifest names a source the stale config does
+    not know, so its links look orphaned.
     """
     apply_all(config)
     if once:
@@ -222,22 +263,8 @@ def watch(config: AppConfig, once: bool = False) -> None:
         )
 
     inotify = inotify_simple.INotify()
-    watch_paths = _collect_watch_paths(config)
-    wd_paths: dict[int, Path] = {}
-    wd_budget: dict[int, int | None] = {}
-    for path, budget in watch_paths:
-        try:
-            # Raw mask, not a library constant: inotify_simple ≥2.0 moved
-            # ALL_EVENTS from `flags` to `masks`, and _WATCH_FLAGS is the
-            # narrower set we actually want anyway.
-            wd = inotify.add_watch(str(path), _WATCH_FLAGS)
-        except OSError:
-            continue
-        wd_paths[wd] = path
-        # One directory can arrive twice (a source that is also a watched_root)
-        # and inotify returns the same wd for both. Keep the wider budget, so
-        # the recursive claim wins over the top-level one.
-        wd_budget[wd] = _wider(wd_budget.get(wd, _TOP_LEVEL_ONLY), budget)
+    wd_paths, wd_budget = _register(inotify, config)
+    stamp = _stamp(config_path)
 
     pending = False
     last_event_t = 0.0
@@ -260,4 +287,11 @@ def watch(config: AppConfig, once: bool = False) -> None:
 
         if pending and (time.monotonic() - last_event_t) >= _DEBOUNCE_S:
             pending = False
+            if reload is not None and _stamp(config_path) != stamp:
+                stamp = _stamp(config_path)
+                config = reload()
+                inotify.close()
+                inotify = inotify_simple.INotify()
+                wd_paths, wd_budget = _register(inotify, config)
+                pending_moves.clear()
             apply_all(config)
