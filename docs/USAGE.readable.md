@@ -414,7 +414,9 @@ $EDITOR ~/.config/repo-overlays/config.toml
 repo-overlay apply
 ```
 
-Removing a source from `config.toml` and running `apply` removes every symlink that source owned, tracked through the per-destination applied-links manifest (§7).
+Removing a source from `config.toml` and running `apply` removes every link that source installed, tracked through the per-destination applied-links manifest (§9.1). An unedited copy goes with the links. An edited copy stays, with a `kept:` warning. When the removed source was the only source providing a destination's key, `apply` withdraws the whole destination, and the manifest and the destination's block in `.git/info/exclude` go too.
+
+A bare `apply` reaches only the destinations that the remaining sources still name: their fixed targets, and the repositories under their watched roots. `apply <path>` reaches any git repository. Before you remove a source that alone declares a fixed target or a watched root, delete the source's keys and run `apply`, so the links go while the destinations are still named.
 
 ## 7. Worktree-specific overlays
 

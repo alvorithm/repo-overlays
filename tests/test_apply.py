@@ -717,6 +717,47 @@ def test_skip_marker_withdraws_previously_applied_links(tmp: Path) -> None:
     assert "AGENTS.md" not in exclude, "exclude block must go too"
 
 
+@pytest.mark.parametrize("sweep", ["apply_one", "apply_all"])
+def test_a_key_without_a_source_is_withdrawn(tmp: Path, sweep: str) -> None:
+    """Unregistering the only source of a key withdraws what it installed.
+
+    Regression: apply returned as soon as no source provided the key, so the
+    destination kept every link, its manifest, and its exclude block, and the
+    links dangled once the source was deleted.
+    """
+    watched = tmp / "Code"
+    keeper = SourceConfig(
+        name="keeper", path=make_source(tmp, "keeper"), private=True, watched_roots=[watched]
+    )
+    gone_dir = make_source(tmp, "gone")
+    overlay = gone_dir / "myproject"
+    (overlay / "js").mkdir(parents=True)
+    (overlay / "AGENTS.md").write_text("guidance")
+    (overlay / "js" / ".overlay-copy").write_text("")
+    (overlay / "js" / "config.js").write_text("intact\n")
+    (overlay / "js" / "edited.js").write_text("as written\n")
+    project = watched / "myproject"
+    _git_init(project)
+
+    apply_one(project, _config(keeper, SourceConfig(name="gone", path=gone_dir, private=True)))
+    assert (project / "AGENTS.md").is_symlink()
+    assert f"[{project}]" in (project / ".git" / "info" / "exclude").read_text()
+    (project / "js" / "edited.js").write_text("local edit\n")
+
+    after = _config(keeper)
+    if sweep == "apply_one":
+        assert apply_one(project, after) is False
+    else:
+        apply_all(after)
+
+    assert not (project / "AGENTS.md").exists() and not (project / "AGENTS.md").is_symlink()
+    assert not (project / "js" / "config.js").exists(), "an intact copy goes"
+    assert (project / "js" / "edited.js").read_text() == "local edit\n", "an edited copy stays"
+    assert not (project / MANIFEST_FILENAME).exists()
+    exclude = (project / ".git" / "info" / "exclude").read_text()
+    assert f"[{project}]" not in exclude, "the marked exclude block is dropped"
+
+
 # ── a source is not a destination ─────────────────────────────────────────
 
 

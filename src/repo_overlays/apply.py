@@ -742,10 +742,11 @@ def apply_one(path: Path, config: AppConfig) -> bool:
         return _withdraw(dest_root, "overlay source is not a destination")
 
     stack = SourceStack(config)
-    # Check at least one source has this key.
     sources = _contributing_sources(key, config)
     if not sources:
-        return False
+        # A key that lost its last source names no overlay, but the tree may
+        # still hold one, whose links dangle once the source is deleted.
+        return _withdraw(dest_root, f"no source provides {key}")
 
     if _is_opted_out(dest_root):
         return _withdraw(dest_root)
@@ -839,11 +840,14 @@ def apply_all(config: AppConfig) -> None:
     apply the trigger for the next one and the daemon never returns to idle.
     An opted-out destination still goes through, because withdrawing its links
     is work that the presence check would read as "nothing to do".
+    So does a destination whose key no source provides any more: its key
+    names nothing to apply, but the links an earlier apply made are still there.
     """
     for key, dest_root, is_fixed in iter_all_destinations(config):
         stack = SourceStack(config)
         sources = _contributing_sources(key, config)
         if not sources:
+            _withdraw(dest_root, f"no source provides {key}")
             continue
         if not _is_opted_out(dest_root) and _already_applied(dest_root, key, is_fixed, stack):
             continue
