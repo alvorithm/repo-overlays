@@ -187,6 +187,7 @@ These commands are available
 
 ```
 repo-overlay init [<path>]       # bootstrap a repo's key from _template/ (dry-run; --write, --key)
+repo-overlay adopt [<path>]      # move unmanaged files in owned trees into their source (dry-run; --write, --max-bytes, --exclude)
 repo-overlay apply [<path>]      # materialise; default = apply everything
 repo-overlay promote <key>       # reconcile drift interactively
 repo-overlay render <src> <dst>  # (internal) render one template
@@ -242,17 +243,26 @@ repo-overlay init <path> --key beadpot --write   # force the key name
 
 Three things stay deliberately manual: registering the source (step 2), cloning anything (the source in step 1 and the target repo itself) and pushing the bootstrapped key directory back to its remote (step 6 commits locally; the push is yours).
 
+### `adopt`: move unmanaged files into their source
+
+git excludes a directory carrying `.overlay-own` as one directory. A real file written into it at the destination, by an agent or by hand, is therefore invisible to git and held by no source. `status` reports it as `unmanaged:`, and a `git clean`, a removed worktree, or a fresh clone deletes it silently. `adopt` makes the move `status` asks for.
+
+```sh
+repo-overlay adopt                     # dry-run over every destination
+repo-overlay adopt <path> --write      # move, then apply that destination
+repo-overlay adopt --write --max-bytes 100000 --exclude '*/wip.local/*-tab-triage/*'
+```
+
+- **Where a file goes.** Into the source that owns its directory, at the same key-relative path, with the `dot_` names restored. When several sources own the directory, the one already holding the deepest part of the file's directory receives it, so a file joins its siblings. Among equals the later source in `config.toml` wins, as it wins an override. The destination is applied after a move, so the file returns to its old path as a link.
+- **What stays.** A file moves only if it is text (valid UTF-8 with no NUL byte), at most `--max-bytes` long (300,000 bytes by default, about a hundred pages), matched by no `--exclude` glob (tested against its absolute path), and absent from the source. Anything else prints `kept: <path> (<reason>)` and stays put for a person to decide.
+- **What it does not do.** It never commits: a moved file stays untracked in the source until someone commits it there. It never deletes.
+- **Output and exit code.** One line per unmanaged file: `would adopt:` or `adopted: <path> -> <source path>`, or `kept:`. It exits 0 in both modes, because a kept file is a decision deferred, not a failure.
+
 ### Scheduled drift digest
 
-A systemd user timer runs `status` daily, because the watcher notifies about drift only *when an apply hits it*. Issues that no apply touches, such as a broken link after a source move, a `.mo` whose partial went away or a `diverged:` marker left unresolved for weeks, surface only when something runs `status`. On this machine the timer looks like this:
+A systemd user timer runs `status` daily, because the watcher notifies about drift only *when an apply hits it*. Issues that no apply touches, such as a broken link after a source move, a `.mo` whose partial went away, a `diverged:` marker left unresolved for weeks, or an `unmanaged:` file, surface only when something runs `status`. The timer works through `~/.local/bin/config-drift-notify` and `config-drift.{service,timer}`, all kept in the dotfiles repo (`~/Code/chezmoi`, `docs/units.md`). Each run moves what `adopt` can move unasked, then links what is left from the day's journal page.
 
-| Piece    | Path                                                                                                |
-| -------- | --------------------------------------------------------------------------------------------------- |
-| script   | `~/.local/bin/config-drift-notify` (chezmoi source: `dot_local/bin/executable_config-drift-notify`) |
-| units    | `config-drift.{service,timer}` under `~/.config/systemd/user/`                                      |
-| schedule | 18:30 daily, `Persistent=true`, 15 min jitter                                                       |
-
-It runs `chezmoi status` and `repo-overlay status`, then sends one `notify-send` listing at most eight paths per section; if both are clean, nothing is sent. Everything lives in the dotfiles repo (`~/.local/share/chezmoi`, README § Config-drift notifier), not here, and `repo-overlay status` is the stable interface it depends on: **line-per-issue on stdout, exit 1 when any issue was found, `All overlays clean.` and exit 0 otherwise.** The digest filters that sentinel line out by exact match.
+The interface it depends on is `status`: **line-per-issue on stdout, exit 1 when any issue was found, `All overlays clean.` and exit 0 otherwise.** The digest filters that sentinel line out by exact match.
 
 Deliberately not in shell startup: agent harnesses (pi, omp, Claude Code) capture shell stderr into their tool results, so a per-shell reminder banner pollutes every agent transcript.
 

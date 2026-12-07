@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from .adopt import DEFAULT_MAX_BYTES, adopt
 from .apply import apply_all, apply_one, tracked_links, unmanaged_owned_paths
 from .config import TOP_LEVEL_CONFIG, AppConfig, load_config
 from .manifest import copy_intact, divergent_markers, file_sha256, read as read_manifest
@@ -32,6 +33,22 @@ def cmd_apply(args: argparse.Namespace) -> int:
         ok = apply_one(Path(path).resolve(), config)
         return 0 if ok else 1
     apply_all(config)
+    return 0
+
+
+def cmd_adopt(args: argparse.Namespace) -> int:
+    """Print one line per unmanaged file: moved (or would move) into a source, or kept."""
+    config = _load(args)
+    path = Path(args.path) if args.path else None
+    verdicts = adopt(
+        config, path, write=args.write, max_bytes=args.max_bytes, excludes=args.exclude or []
+    )
+    verb = "adopted" if args.write else "would adopt"
+    for v in verdicts:
+        if v.target is not None:
+            print(f"{verb}: {v.path} -> {v.target}")
+        else:
+            print(f"kept: {v.path} ({v.reason})")
     return 0
 
 
@@ -242,7 +259,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         for rel in unmanaged_owned_paths(
             key, dest_root, is_fixed, stack, [lr.path for lr in manifest.links]
         ):
-            print(f"unmanaged: {dest_root / rel} -> move it into the source or delete it")
+            print(f"unmanaged: {dest_root / rel} -> repo-overlay adopt, or delete it")
             issues += 1
 
         for marker in divergent_markers(dest_root):
@@ -372,6 +389,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Also list git repos under watched roots that no overlay key covers",
     )
     sp.set_defaults(func=cmd_status)
+
+    adp = sub.add_parser(
+        "adopt",
+        help="Move unmanaged files in owned trees into their source (dry-run unless --write)",
+    )
+    adp.add_argument("path", nargs="?", help="Limit to the destination containing PATH")
+    adp.add_argument(
+        "--max-bytes", type=int, default=DEFAULT_MAX_BYTES, metavar="N",
+        help=f"Keep a file larger than N bytes (default: {DEFAULT_MAX_BYTES})",
+    )
+    adp.add_argument(
+        "--exclude", action="append", metavar="GLOB",
+        help="Keep a file whose absolute path matches GLOB (repeatable)",
+    )
+    adp.add_argument(
+        "--write", action="store_true",
+        help="Move the files and apply each destination (default: dry-run)",
+    )
+    adp.set_defaults(func=cmd_adopt)
 
     return p
 
