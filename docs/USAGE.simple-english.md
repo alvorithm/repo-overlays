@@ -9,7 +9,7 @@ repo-overlays composes Markdown guidance that you or your team write into projec
 - **Shared snippets**: Mustache partials compose `_shared/*.md` into project overlays. Common guidance then lives in one place only.
 - **Drift detection**: when an agent edits a live file, the next apply refuses to overwrite it. The apply saves a `.proposed` render and sends you a notification. An interactive promote step reconciles the edits.
 - **Content-change detection**: repo-overlays makes sure that a `*.json.mo` render is parseable before it writes the render. It refuses an unparseable render and keeps the last good render live. `status` then reports `invalid-json`. A per-link render hash makes `apply <path>` (the cd hook and the editor hooks) re-render after a partial edit or a template edit, even though no path changed. `status` reports a render that nothing re-applied with the `stale:` prefix. A `stale:` line means that the watcher was down for that edit.
-- **Data-driven templates**: a key that carries `data.toml` is *data-active*. The `.mo` templates of that key render Mustache variables and sections (chevron) against the parsed TOML. Every other key keeps the legacy partial-only contract, byte-identical. `status` lints variable refs that resolve against no data key and prints `unknown-data-ref:`.
+- **Data-driven templates**: a key that carries `data.toml` is *data-active*. The `.mo` templates of that key render Mustache variables and sections (chevron) against the parsed TOML. Every other key resolves partials and removes comments. It keeps every other tag byte-identical. `status` lints variable refs that resolve against no data key and prints `unknown-data-ref:`.
 - **New-repo bootstrap**: `repo-overlay init` instantiates the `_template/` skeleton of each source into `<source>/<key>/` for a destination that no key covers yet, and then applies it. A repo setup therefore costs one command. `repo-overlay status --unmanaged` lists the git repos under the watched roots that no key covers at all (§5 `init`).
 - **Multi-source composition**: you can stack several overlay repos, private ones and public ones. A collaborator can then contribute to one repo without sight of the others.
 
@@ -33,6 +33,16 @@ repo-overlays composes Markdown guidance that you or your team write into projec
 
 - **Partial**: `_shared/<name>.md` in any source. A template references it as `{{>_shared/<name>.md}}`.
 
+- **Comment**: `{{! … }}` in a template renders to nothing in every key. This is also true in a partial that the template includes. A comment can span more than one line. A comment that is alone on its line removes the whole line and its newline. Any other comment removes only the tag. An author can use a comment to record where a passage comes from, for example `{{! rule: <id> }}`. The reader does not see it. A file that does not end in `.mo` is not a template, so the reader sees a comment in that file. Partials resolve before comments, so a `{{>…}}` inside a comment is still included.
+
+  To keep a literal `{{!` in the output, put Mustache set-delimiter tags around it. These tags render to nothing, and they work the same in a data-active key:
+
+  ```text
+  Mark the passage with {{=<% %>=}}`{{! rule: <id> }}`<%={{ }}=%>.
+  ```
+
+  The output is `` Mark the passage with `{{! rule: <id> }}`. ``
+
 - **Template**: Any file in a source that ends in `.mo`. repo-overlays renders it to `_rendered/<key>/<path>` and strips the extension. It symlinks every file that does not end in `.mo` verbatim. A template whose destination ends in `.json` must render to parseable JSON. repo-overlays refuses an unparseable render, and `status` reports `invalid-json`.
 
 - **Data**: `<key>/data.toml` in any source. A key that carries one is *data-active*. The `.mo` templates of that key render with full Mustache against the parsed TOML:
@@ -42,7 +52,7 @@ repo-overlays composes Markdown guidance that you or your team write into projec
   - inverted sections `{{^x}}`
   - raw values `{{{x}}}`
 
-  A key without one keeps the legacy contract: only `{{>partial}}` resolves, and every other `{{…}}` passes through verbatim. The file resolves like a partial. The first source in stack order wins, repo-overlays takes the whole file, it never merges the file, and it applies the privacy rules. repo-overlays never materialises `data.toml`. A list-of-table value gets `first` and `last` booleans, which are reserved keys, so a template can join the items with commas.
+  A key without one resolves only `{{>partial}}`, comments, and set-delimiter tags. Every other `{{…}}` passes through verbatim. The file resolves like a partial. The first source in stack order wins, repo-overlays takes the whole file, it never merges the file, and it applies the privacy rules. repo-overlays never materialises `data.toml`. A list-of-table value gets `first` and `last` booleans, which are reserved keys, so a template can join the items with commas.
 
 - **Skeleton**: `_template/` in any source. It is a key skeleton and not an overlay key. `repo-overlay init` instantiates it into `<source>/<key>/` for a destination. `init` substitutes `{{key}}`, `{{slug}}`, `{{dest}}` and `{{remote}}` in paths and bodies, and it leaves every other tag for `apply`. A skeleton belongs to one source, and `init` instantiates it for *every* key that it touches. A skeleton therefore holds only the files that the source owns for every repo (§5).
 

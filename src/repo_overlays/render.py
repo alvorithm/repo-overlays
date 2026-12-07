@@ -62,16 +62,16 @@ def render_text(
     an apply can tell whether a live file is current without re-rendering.
 
     *key* gates variable rendering: only a key carrying a ``data.toml`` gets
-    Mustache variables and sections (chevron over the partial-resolved text);
-    without one the output is byte-identical to legacy partial-only
-    resolution, and ``{{variable}}``/``{{#section}}`` stay verbatim.
+    Mustache variables and sections (chevron over the partial-resolved text).
+    Without one, only comments and delimiter changes render (see
+    :func:`_strip_comments`), and ``{{variable}}``/``{{#section}}`` stay
+    verbatim.
     """
     text = resolve_template_text(src, stack, requesting)
-    if key is not None:
-        data = stack.data_for_key(key, requesting)
-        if data is not None:
-            text = chevron.render(text, data, partials_path="", partials_dict={})
-    return text
+    data = stack.data_for_key(key, requesting) if key is not None else None
+    if data is not None:
+        return chevron.render(text, data, partials_path="", partials_dict={})
+    return _strip_comments(text)
 
 
 def render_bytes(
@@ -234,6 +234,48 @@ def _resolve_partials(template: str, loader: _PartialLoader) -> str:
         return _resolve_partials(partial_content, loader)
 
     return _PARTIAL_RE.sub(_replace, template)
+
+
+def _strip_comments(text: str) -> str:
+    """Remove Mustache comment and set-delimiter tags; keep every other byte.
+
+    The tag rules are chevron's, so a key gains or loses a ``data.toml``
+    without a comment changing meaning: the sigil follows the opening
+    delimiter directly (``{{ !x}}`` is no comment), a comment may span lines,
+    and ``{{=<% %>=}}`` switches the delimiters until the next such tag. A
+    tag alone on its line (whitespace aside) takes the whole line with it,
+    newline included; any other takes only itself. An unclosed tag stays text.
+    """
+    otag, ctag = "{{", "}}"
+    out: list[str] = []
+    kept = 0  # text[kept:start] is still to be copied
+    pos = 0
+    while (start := text.find(otag, pos)) != -1:
+        body = start + len(otag)
+        sigil = text[body : body + 1]
+        end = text.find(ctag, body + 1) if sigil in ("!", "=") else -1
+        if end == -1:
+            pos = body
+            continue
+        delims = None
+        if sigil == "=":
+            inner = text[body + 1 : end]
+            delims = inner[:-1].split()
+            if not inner.endswith("=") or len(delims) != 2:
+                pos = body
+                continue
+        stop = end + len(ctag)
+        line_start = text.rfind("\n", 0, start) + 1
+        newline = text.find("\n", stop)
+        line_end = len(text) if newline == -1 else newline + 1
+        if not text[line_start:start].strip() and not text[stop:line_end].strip():
+            start, stop = line_start, line_end
+        out.append(text[kept:start])
+        kept = pos = stop
+        if delims is not None:
+            otag, ctag = delims
+    out.append(text[kept:])
+    return "".join(out)
 
 
 def _notify(path: Path) -> None:

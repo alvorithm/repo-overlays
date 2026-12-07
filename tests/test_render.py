@@ -256,6 +256,67 @@ def test_no_data_key_keeps_variables_verbatim(tmp: Path) -> None:
     assert rendered.read_text() == "Hi {{name}}!{{#list}}x{{/list}}"
 
 
+# ── comments render to nothing in every key ─────────────────────────────────
+
+
+def _render_key(tmp: Path, text: str, data: str | None = None) -> str:
+    """Render *text* as a template of key `overlay`, with *data* as its data.toml."""
+    src_dir = make_source(tmp, "src1")
+    key_dir = src_dir / "overlay"
+    key_dir.mkdir()
+    if data is not None:
+        (key_dir / "data.toml").write_text(data)
+    template = key_dir / "AGENTS.md.mo"
+    template.write_text(text)
+    rendered = tmp / "rendered" / "AGENTS.md"
+    _, stack = _stack_from_dirs(tmp, (src_dir, "src1", False))
+    render_template(src=template, rendered_dest=rendered, stack=stack, key="overlay")
+    return rendered.read_text()
+
+
+def test_standalone_comment_removes_its_line(tmp: Path) -> None:
+    """A comment alone on its line takes the line and its newline with it;
+    variables and sections around it stay verbatim."""
+    out = _render_key(tmp, "Hi {{name}}\n  {{! rule: do:x:y }}  \n{{#s}}z{{/s}}\n")
+    assert out == "Hi {{name}}\n{{#s}}z{{/s}}\n"
+
+
+def test_inline_comment_removes_only_the_tag(tmp: Path) -> None:
+    out = _render_key(tmp, "Close the entry.{{! rule: do:x:y, do:x:z }} Then dump.\n")
+    assert out == "Close the entry. Then dump.\n"
+
+
+def test_multiline_comment_is_removed(tmp: Path) -> None:
+    """A comment may span lines: standalone, it takes every line it covers;
+    inline, the text on both sides joins."""
+    out = _render_key(tmp, "a\n{{! rule:\n  do:x:y }}\nb {{! one\ntwo }} c\n")
+    assert out == "a\nb  c\n"
+
+
+def test_comment_in_partial_is_removed(tmp: Path) -> None:
+    src_dir = make_source(tmp, "src1")
+    (src_dir / "_shared" / "rule.md").write_text("{{! rule: do:x:y }}\nAlways dump.\n")
+    out = _render_key(tmp, "# Title\n{{>_shared/rule.md}}\nEnd\n")
+    assert out == "# Title\nAlways dump.\n\nEnd\n"
+
+
+_LITERAL = "Write {{=<% %>=}}`{{! rule: <id> }}`<%={{ }}=%> beside the passage.\n"
+
+
+def test_set_delimiters_keep_a_literal_comment(tmp: Path) -> None:
+    """The documented escape: under other delimiters `{{!` is text, and the
+    delimiter tags themselves render to nothing, in either kind of key."""
+    want = "Write `{{! rule: <id> }}` beside the passage.\n"
+    assert _render_key(tmp / "plain", _LITERAL) == want
+    assert _render_key(tmp / "data", _LITERAL, data='name = "x"\n') == want
+
+
+def test_data_key_still_renders_with_chevron(tmp: Path) -> None:
+    """A key with data.toml keeps chevron: variables render, comments go."""
+    out = _render_key(tmp, "{{! rule: do:x:y }}\nHi {{name}}{{! inline }}!\n", data='name = "x"\n')
+    assert out == "Hi x!\n"
+
+
 def test_data_key_renders_sections_and_raw_json(tmp: Path) -> None:
     """A key with data.toml gets full Mustache: sections iterate, first/last
     join members with commas, {{{raw}}} emits unescaped JSON fragments."""
