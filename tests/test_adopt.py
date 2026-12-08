@@ -1,10 +1,11 @@
 """`adopt`: unmanaged files in an own-marked tree move into the owning source.
 
 Contracts covered (USAGE.md §5 `adopt`):
-- a small text file moves into its source and comes back as a link;
+- a text file of any size moves into its source and comes back as a link;
 - a dry run moves nothing;
-- a binary file, a file over the cap, an excluded file, and a file whose path
-  the source already holds are kept, each with its reason;
+- a binary file, an excluded file, and a file whose path the source already
+  holds are kept, each with its reason and its cure;
+- the config's `adopt_exclude` globs apply on every run, besides `--exclude`;
 - of two sources owning the directory, the one already holding the file's
   directory receives it.
 """
@@ -61,6 +62,17 @@ def test_small_text_file_moves_into_the_source_and_returns_as_a_link(tmp: Path) 
     assert adopt(config, project) == [], "nothing is unmanaged any more"
 
 
+def test_a_large_text_file_moves_too(tmp: Path) -> None:
+    owned, project, config = _setup(tmp)
+    log = project / "wip.local" / "run.log"
+    log.write_text("line\n" * 100_000)  # 500,000 bytes
+
+    [verdict] = adopt(config, project, write=True)
+
+    assert verdict.target == owned / "run.log"
+    assert log.is_symlink() and (owned / "run.log").stat().st_size == 500_000
+
+
 def test_dry_run_moves_nothing(tmp: Path) -> None:
     owned, project, config = _setup(tmp)
     note = project / "wip.local" / "notes.md"
@@ -77,7 +89,7 @@ def test_files_outside_the_rule_are_kept_with_their_reason(tmp: Path) -> None:
     owned, project, config = _setup(tmp)
     wip = project / "wip.local"
     (wip / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\0")
-    (wip / "big.json").write_text("x" * 101)
+    (wip / "big.json").write_text("x" * 400_000)
     (wip / "tabs").mkdir()
     (wip / "tabs" / "tabs.org").write_text("private\n")
     # The source holds this path, but no apply ran since, so the real file at
@@ -85,15 +97,15 @@ def test_files_outside_the_rule_are_kept_with_their_reason(tmp: Path) -> None:
     (owned / "taken.md").write_text("the source's own\n")
     (wip / "taken.md").write_text("local\n")
 
-    verdicts = _by_name(
-        adopt(config, project, write=True, max_bytes=100, excludes=["*/wip.local/tabs/*"])
-    )
+    verdicts = _by_name(adopt(config, project, write=True, excludes=["*/wip.local/tabs/*"]))
 
-    assert verdicts["image.png"].reason == "binary"
-    assert verdicts["big.json"].reason == "101 bytes, over the 100-byte cap"
-    assert verdicts["tabs.org"].reason == "excluded by */wip.local/tabs/*"
-    assert verdicts["taken.md"].reason.startswith("the source already holds ")
-    for name in ("image.png", "big.json", "taken.md"):
+    assert verdicts["image.png"].reason == "binary: move it under the set's exp.local/ or delete it"
+    assert verdicts["big.json"].target == owned / "big.json"
+    assert verdicts["tabs.org"].reason == "excluded by */wip.local/tabs/* on the command line"
+    assert verdicts["taken.md"].reason == (
+        f"the source already holds {owned / 'taken.md'}: diff and remove one"
+    )
+    for name in ("image.png", "taken.md"):
         assert not (wip / name).is_symlink(), f"{name} stays where it was"
     assert (owned / "taken.md").read_text() == "the source's own\n"
     assert (wip / "tabs" / "tabs.org").read_text() == "private\n"
@@ -123,3 +135,24 @@ def test_the_source_holding_the_directory_receives_the_file(tmp: Path) -> None:
 
     assert verdicts["data.json"].target == study / "data.json"
     assert verdicts["top.md"].target == first / "myproject" / "wip.local" / "top.md"
+
+
+def test_config_excludes_apply_without_the_flag(tmp: Path) -> None:
+    owned, project, _ = _setup(tmp)
+    cfg_file = tmp / "config.toml"
+    config = AppConfig(
+        sources=[SourceConfig(name="personal", path=owned.parent.parent, private=True)],
+        adopt_exclude=["*/wip.local/tabs/*"],
+        path=cfg_file,
+    )
+    wip = project / "wip.local"
+    (wip / "tabs").mkdir()
+    (wip / "tabs" / "tabs.org").write_text("private\n")
+    (wip / "extra.md").write_text("extra\n")
+
+    verdicts = _by_name(adopt(config, project, write=True, excludes=["*/extra.md"]))
+
+    assert verdicts["tabs.org"].reason == f"excluded by */wip.local/tabs/* in {cfg_file}"
+    assert verdicts["extra.md"].reason == "excluded by */extra.md on the command line"
+    assert not (wip / "tabs" / "tabs.org").is_symlink()
+    assert not (owned / "tabs").exists()

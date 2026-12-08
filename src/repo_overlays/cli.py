@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from .adopt import DEFAULT_MAX_BYTES, adopt
+from .adopt import adopt
 from .apply import apply_all, apply_one, tracked_links, unmanaged_owned_paths
 from .config import TOP_LEVEL_CONFIG, AppConfig, load_config
 from .manifest import copy_intact, divergent_markers, file_sha256, read as read_manifest
@@ -40,9 +40,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     """Print one line per unmanaged file: moved (or would move) into a source, or kept."""
     config = _load(args)
     path = Path(args.path) if args.path else None
-    verdicts = adopt(
-        config, path, write=args.write, max_bytes=args.max_bytes, excludes=args.exclude or []
-    )
+    verdicts = adopt(config, path, write=args.write, excludes=args.exclude or [])
     verb = "adopted" if args.write else "would adopt"
     for v in verdicts:
         if v.target is not None:
@@ -396,12 +394,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     adp.add_argument("path", nargs="?", help="Limit to the destination containing PATH")
     adp.add_argument(
-        "--max-bytes", type=int, default=DEFAULT_MAX_BYTES, metavar="N",
-        help=f"Keep a file larger than N bytes (default: {DEFAULT_MAX_BYTES})",
-    )
-    adp.add_argument(
         "--exclude", action="append", metavar="GLOB",
-        help="Keep a file whose absolute path matches GLOB (repeatable)",
+        help="Keep a file whose absolute path matches GLOB, on top of the config's "
+        "adopt_exclude (repeatable)",
     )
     adp.add_argument(
         "--write", action="store_true",

@@ -29,6 +29,11 @@ class SourceConfig:
 @dataclass(frozen=True)
 class AppConfig:
     sources: list[SourceConfig]
+    #: Globs, matched against a file's absolute path, naming unmanaged files
+    #: that `adopt` never moves (top-level `adopt_exclude` in config.toml).
+    adopt_exclude: list[str] = field(default_factory=list)
+    #: The config.toml this was loaded from, named in `adopt`'s kept lines.
+    path: Path | None = None
 
     @property
     def unified_targets(self) -> dict[str, Path]:
@@ -169,7 +174,9 @@ def load_config(top_config: Path | None = None) -> AppConfig:
             )
         )
 
-    config = AppConfig(sources=sources)
+    config = AppConfig(
+        sources=sources, adopt_exclude=list(data.get("adopt_exclude", [])), path=cfg_path
+    )
     _validate(config)
     return config
 

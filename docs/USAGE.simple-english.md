@@ -233,7 +233,7 @@ These commands are available:
 
 ```
 repo-overlay init [<path>]       # bootstrap a repo's key from _template/ (dry-run; --write, --key)
-repo-overlay adopt [<path>]      # move unmanaged files in owned trees into their source (dry-run; --write, --max-bytes, --exclude)
+repo-overlay adopt [<path>]      # move unmanaged files in owned trees into their source (dry-run; --write, --exclude)
 repo-overlay apply [<path>]      # materialise; default = apply everything
 repo-overlay promote <key>       # reconcile drift interactively
 repo-overlay render <src> <dst>  # (internal) render one template
@@ -330,7 +330,7 @@ git excludes a directory that carries `.overlay-own` as one directory. An agent 
 ```sh
 repo-overlay adopt                     # dry-run over every destination
 repo-overlay adopt <path> --write      # move, then apply that destination
-repo-overlay adopt --write --max-bytes 100000 --exclude '*/wip.local/*-tab-triage/*'
+repo-overlay adopt --write --exclude '*/wip.local/*-tab-triage/*'
 ```
 
 - **Where a file goes.** `adopt` moves the file into the source that owns its directory. The file keeps the same key-relative path, and `adopt` restores the `dot_` names. Sometimes several sources own the directory. Then the source that already holds the deepest part of the file's directory gets the file. The file therefore joins its siblings. If two sources are equal, the later source in `config.toml` wins. This is the same rule as for an override. After the move, `adopt` applies the destination. The file therefore comes back at its old path as a link.
@@ -338,11 +338,16 @@ repo-overlay adopt --write --max-bytes 100000 --exclude '*/wip.local/*-tab-triag
 - **What stays.** `adopt` moves a file only when all of these conditions are true:
 
   - The file is text: valid UTF-8 with no NUL byte.
-  - The file is not longer than `--max-bytes`. The default is 300,000 bytes, which is about a hundred pages.
-  - No `--exclude` glob matches the file. `adopt` tests each glob against the absolute path of the file.
+  - No exclude glob matches the file. `adopt` tests each glob against the absolute path of the file. The globs come from the top-level `adopt_exclude` list in `~/.config/repo-overlays/config.toml`, which every run reads. Each `--exclude` flag adds one glob for one run.
   - The source does not already contain the file.
 
-  For every other file, `adopt` prints `kept: <path> (<reason>)`. The file stays where it is, and a person decides what to do with it.
+  The size of the file does not matter. For every other file, `adopt` prints `kept: <path> (<reason>: <cure>)`. The file stays where it is, and a person decides what to do with it. The reasons are these:
+
+  - `binary: move it under the set's exp.local/ or delete it`. Experiment outputs and media live untracked and compressed in the set's `exp.local/`, never in a source.
+  - `excluded by <glob> in <config>` or `excluded by <glob> on the command line`. The cure is to edit that declaration.
+  - `the source already holds <target>: diff and remove one`.
+  - `no source owns its directory: mark the directory with .overlay-own in a source, or move it`.
+  - `not a regular file: move it out of the owned tree or delete it`.
 
 - **What it does not do.** `adopt` never commits. A moved file is an untracked file in the source until somebody commits it there. `adopt` never deletes.
 
@@ -457,7 +462,14 @@ path = "~/Overlays/beadpot-docs"    # local clone of a public docs repo
 remote = "git@<forge>:<user>/beadpot-docs.git"
 ```
 
-The `config.toml` file of each source still declares the `[targets]` and the `watched_roots` of that source. The top-level file lists the sources and orders them, and it does nothing else.
+The `config.toml` file of each source still declares the `[targets]` and the `watched_roots` of that source. The top-level file lists the sources and orders them. It also names the files that `adopt` never moves (§ 5 `adopt`):
+
+```toml
+# before the first [[sources]] block
+adopt_exclude = [
+    "*/desmi/wip.local/20261110-experiment-tab-triage/*",
+]
+```
 
 ### 6.2 Composition rules
 

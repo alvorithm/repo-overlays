@@ -197,7 +197,7 @@ The following commands are available:
 
 ```
 repo-overlay init [<path>]       # bootstrap a repo's key from _template/ (dry-run; --write, --key)
-repo-overlay adopt [<path>]      # move unmanaged files in owned trees into their source (dry-run; --write, --max-bytes, --exclude)
+repo-overlay adopt [<path>]      # move unmanaged files in owned trees into their source (dry-run; --write, --exclude)
 repo-overlay apply [<path>]      # materialise; default = apply everything
 repo-overlay promote <key>       # reconcile drift interactively
 repo-overlay render <src> <dst>  # (internal) render one template
@@ -260,11 +260,16 @@ git excludes a directory carrying `.overlay-own` as one whole directory. So when
 ```sh
 repo-overlay adopt                     # dry-run over every destination
 repo-overlay adopt <path> --write      # move, then apply that destination
-repo-overlay adopt --write --max-bytes 100000 --exclude '*/wip.local/*-tab-triage/*'
+repo-overlay adopt --write --exclude '*/wip.local/*-tab-triage/*'
 ```
 
 - **Where a file goes.** The file goes into the source that owns its directory, at the same key-relative path, with the `dot_` names restored. When several sources own the directory, the source that already holds the deepest part of the file's directory receives the file, so the file joins its siblings. Among equals, the later source in `config.toml` wins, just as it wins an override. After the move, `adopt` applies the destination, so the file comes back at its old path as a link.
-- **What stays.** `adopt` moves a file only when the file is text (valid UTF-8 with no NUL byte), at most `--max-bytes` long (300,000 bytes by default, about a hundred pages), matched by no `--exclude` glob (tested against its absolute path), and absent from the source. Any other file prints `kept: <path> (<reason>)` and stays where it is, for a person to decide.
+- **What stays.** `adopt` moves a file of any size when the file is text (valid UTF-8 with no NUL byte), matched by no exclude glob, and absent from the source. `adopt` tests each exclude glob against the absolute path of the file. The globs come from the top-level `adopt_exclude` list in `~/.config/repo-overlays/config.toml` (§ 6.1), which every run reads, and from `--exclude`, which adds to that list for one run. Any other file prints `kept: <path> (<reason>: <cure>)` and stays where it is, for a person to decide:
+  - `binary: move it under the set's exp.local/ or delete it`. Experiment outputs and media live untracked and compressed in the set's `exp.local/`, never in a source.
+  - `excluded by <glob> in <config>` or `excluded by <glob> on the command line`. The cure is to edit that declaration.
+  - `the source already holds <target>: diff and remove one`.
+  - `no source owns its directory: mark the directory with .overlay-own in a source, or move it`.
+  - `not a regular file: move it out of the owned tree or delete it`.
 - **What it does not do.** `adopt` never commits: a moved file is an untracked file in the source until someone commits it there. `adopt` never deletes.
 - **Output and exit code.** `adopt` prints one line per unmanaged file: `would adopt:` or `adopted: <path> -> <source path>`, or `kept:`. It exits 0 in both modes, because a kept file is a decision deferred, not a failure.
 
@@ -373,7 +378,14 @@ path = "~/Overlays/beadpot-docs"    # local clone of a public docs repo
 remote = "git@<forge>:<user>/beadpot-docs.git"
 ```
 
-Each source's own `config.toml` still declares that source's `[targets]` and `watched_roots`. The top-level file only enumerates and orders the sources.
+Each source's own `config.toml` still declares that source's `[targets]` and `watched_roots`. The top-level file only enumerates and orders the sources, and names the files that `adopt` never moves (§ 5 `adopt`):
+
+```toml
+# before the first [[sources]] block
+adopt_exclude = [
+    "*/desmi/wip.local/20261110-experiment-tab-triage/*",
+]
+```
 
 ### 6.2 Composition rules
 

@@ -4,8 +4,8 @@
 ``unmanaged:``. The tree is excluded from git as one directory, so such a file
 is invisible to git and absent from every source: a ``git clean`` or a removed
 worktree deletes it silently. `adopt` makes the move `status` asks for, but
-only for files small and plain enough to move unasked; everything else is kept
-and named with its reason.
+only for text files; everything else is kept and named with its reason and its
+cure.
 """
 
 from __future__ import annotations
@@ -20,10 +20,6 @@ from .config import AppConfig
 from .manifest import read as read_manifest
 from .resolve import iter_all_destinations, resolve_key_dest, source_roots
 from .sources import OWN_MARKER, SourceStack
-
-#: About a hundred pages of text.
-DEFAULT_MAX_BYTES = 300_000
-
 
 @dataclass(frozen=True)
 class Verdict:
@@ -81,26 +77,32 @@ def judge(
     rel: Path,
     is_fixed: bool,
     stack: SourceStack,
-    max_bytes: int,
-    excludes: list[str],
+    excludes: list[tuple[str, str]],
 ) -> Verdict:
-    """Decide whether the unmanaged file at *path* moves, and where."""
-    for glob in excludes:
+    """Decide whether the unmanaged file at *path* moves, and where.
+
+    *excludes* pairs each glob with where it was declared. Every reason to
+    keep a file names the cure after a colon, or names the declaration to edit.
+    """
+    for glob, origin in excludes:
         if fnmatch(str(path), glob):
-            return Verdict(path, reason=f"excluded by {glob}")
+            return Verdict(path, reason=f"excluded by {glob} {origin}")
     if path.is_symlink() or not path.is_file():
-        return Verdict(path, reason="not a regular file")
-    size = path.stat().st_size
-    if size > max_bytes:
-        return Verdict(path, reason=f"{size} bytes, over the {max_bytes}-byte cap")
+        return Verdict(
+            path, reason="not a regular file: move it out of the owned tree or delete it"
+        )
     if not _is_text(path):
-        return Verdict(path, reason="binary")
+        return Verdict(path, reason="binary: move it under the set's exp.local/ or delete it")
     targets = _owning_targets(key, rel, is_fixed, stack)
     if not targets:
-        return Verdict(path, reason="no source owns its directory")
+        return Verdict(
+            path,
+            reason="no source owns its directory: "
+            "mark the directory with .overlay-own in a source, or move it",
+        )
     target = targets[0]
     if target.exists() or target.is_symlink():
-        return Verdict(path, reason=f"the source already holds {target}")
+        return Verdict(path, reason=f"the source already holds {target}: diff and remove one")
     return Verdict(path, target=target)
 
 
@@ -109,15 +111,18 @@ def adopt(
     path: Path | None = None,
     *,
     write: bool = False,
-    max_bytes: int = DEFAULT_MAX_BYTES,
     excludes: list[str] | None = None,
 ) -> list[Verdict]:
     """Judge every unmanaged file, and with *write* move the movable ones.
 
-    Each destination that received a move is applied again, so the moved file
-    comes back at its old path as a link into the source.
+    The config's `adopt_exclude` globs always apply; *excludes*, from the
+    command line, add to them. Each destination that received a move is
+    applied again, so the moved file comes back at its old path as a link into
+    the source.
     """
-    excludes = excludes or []
+    where = f"in {config.path}" if config.path is not None else "in the config"
+    globs = [(g, where) for g in config.adopt_exclude]
+    globs += [(g, "on the command line") for g in excludes or []]
     stack = SourceStack(config)
     if path is not None:
         resolved = resolve_key_dest(path.resolve(), config)
@@ -135,7 +140,7 @@ def adopt(
         links = [lr.path for lr in read_manifest(dest_root).links]
         moved = False
         for rel in unmanaged_owned_paths(key, dest_root, is_fixed, stack, links):
-            v = judge(dest_root / rel, key, Path(rel), is_fixed, stack, max_bytes, excludes)
+            v = judge(dest_root / rel, key, Path(rel), is_fixed, stack, globs)
             verdicts.append(v)
             if write and v.target is not None:
                 v.target.parent.mkdir(parents=True, exist_ok=True)
