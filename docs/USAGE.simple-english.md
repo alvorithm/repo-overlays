@@ -462,6 +462,18 @@ path = "~/Overlays/beadpot-docs"    # local clone of a public docs repo
 remote = "git@<forge>:<user>/beadpot-docs.git"
 ```
 
+Some sources must not appear in a published dotfiles repository. Register such a source in a drop-in file. A drop-in file is a `*.toml` file in the directory `~/.config/repo-overlays/config.d/`. A drop-in file contains `[[sources]]` entries only. `repo-overlay` reads the top-level file first. Then it reads the drop-in files in name order. Thus a source from a drop-in file comes after all the sources of the top-level file. The `config.d/` directory is adjacent to the file that the command loads. For example, `--config /x/y.toml` reads `/x/config.d/`. If there is no `config.d/` directory, this is not an error.
+
+A drop-in file can be a symbolic link to a file in the source that it registers. Then a backup of the source also contains the registration.
+
+Three errors stop the load:
+
+- A drop-in file is not valid TOML.
+- A drop-in file contains a top-level key other than `sources`.
+- The name or the resolved path of a source is the same as that of an earlier source.
+
+Each error message gives the name of the file. For the third error, the message gives the names of the two files.
+
 The `config.toml` file of each source still declares the `[targets]` and the `watched_roots` of that source. The top-level file lists the sources and orders them. It also names the files that `adopt` never moves (§ 5 `adopt`):
 
 ```toml
