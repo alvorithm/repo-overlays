@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 import tomllib
@@ -32,6 +33,13 @@ OWN_MARKER = ".overlay-own"
 #: declaration, never materialised.
 COPY_MARKER = ".overlay-copy"
 
+#: Marker file declaring that nothing at or under the directory it sits in
+#: materialises: no source provides a file there, so a prune removes any link
+#: already placed, and the watcher does not descend into it. It keeps a tree
+#: of untracked, machine-written output (an overlay set's `exp.local/` and its
+#: `runs/`) in the source only. A declaration, never materialised.
+SKIP_MARKER = ".overlay-skip"
+
 #: Per-key template data file. Its presence makes the key *data-active* (see
 #: ``data_for_key``); it is a declaration, never materialised.
 DATA_FILENAME = "data.toml"
@@ -46,12 +54,38 @@ def is_tool_junk(rel: Path) -> bool:
 
 def _is_junk(rel: Path) -> bool:
     """True for editor leftovers, tool caches and markers, which never materialise."""
-    if rel.name in (OWN_MARKER, COPY_MARKER):
+    if rel.name in (OWN_MARKER, COPY_MARKER, SKIP_MARKER):
         return True
     # Only the key-root data.toml is the contract; a nested one is an ordinary file.
     if rel.name == DATA_FILENAME and len(rel.parts) == 1:
         return True
     return is_tool_junk(rel)
+
+
+def is_skipped_dir(path: Path) -> bool:
+    """True if *path* is a directory carrying an `.overlay-skip` marker."""
+    return (path / SKIP_MARKER).is_file()
+
+
+def _walk_files(key_dir: Path, skipped: set[Path]) -> Iterator[Path]:
+    """Yield every file under *key_dir* outside a skipped directory.
+
+    A skipped directory is recorded, key-relative, in *skipped* and never
+    descended, so a large output tree below one costs a single stat. Tool
+    caches are pruned here too; symlinked directories are not followed, as
+    `rglob` never followed them.
+    """
+    for parent, dirnames, filenames in os.walk(key_dir):
+        here = Path(parent)
+        if SKIP_MARKER in filenames and (here / SKIP_MARKER).is_file():
+            skipped.add(here.relative_to(key_dir))
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d not in _JUNK_DIRS]
+        for name in filenames:
+            path = here / name
+            if path.is_file():
+                yield path
 
 
 class SourceStack:
@@ -98,27 +132,45 @@ class SourceStack:
         """
         # Build map: rel_path → (abs_path, source); later sources win.
         merged: dict[Path, tuple[Path, SourceConfig]] = {}
+        for rel, abs_path, src in self._scan(key):
+            if _is_junk(rel):
+                continue
+            if rel in merged and report_overrides:
+                loser = merged[rel][1]
+                print(
+                    f"  override: {key}/{rel}: {src.name} replaces {loser.name} "
+                    "(whole file, not merged)",
+                    file=sys.stderr,
+                )
+            merged[rel] = (abs_path, src)
+        yield from ((abs_path, src) for abs_path, src in merged.values())
+
+    def _scan(self, key: str) -> list[tuple[Path, Path, SourceConfig]]:
+        """Return (key_relative, absolute, source) for every file under *key*, in stack order.
+
+        Markers and junk are included; callers filter. A file at or under a
+        directory that carries `.overlay-skip` in *any* source serving the key
+        is left out, as the own and copy markers apply whichever source
+        provides the file: whether a tree reaches the destination is a
+        property of where it lands.
+        """
+        skipped: set[Path] = set()
+        found: list[tuple[Path, Path, SourceConfig]] = []
         for src in self._config.sources:
             if key in src.ignore_keys:
                 continue
             key_dir = src.path / key
             if not key_dir.is_dir():
                 continue
-            for abs_path in key_dir.rglob("*"):
-                if not abs_path.is_file():
-                    continue
-                rel = abs_path.relative_to(key_dir)
-                if _is_junk(rel):
-                    continue
-                if rel in merged and report_overrides:
-                    loser = merged[rel][1]
-                    print(
-                        f"  override: {key}/{rel}: {src.name} replaces {loser.name} "
-                        "(whole file, not merged)",
-                        file=sys.stderr,
-                    )
-                merged[rel] = (abs_path, src)
-        yield from ((abs_path, src) for abs_path, src in merged.values())
+            for abs_path in _walk_files(key_dir, skipped):
+                found.append((abs_path.relative_to(key_dir), abs_path, src))
+        if not skipped:
+            return found
+        return [f for f in found if skipped.isdisjoint(f[0].parents)]
+
+    def _marker_dirs(self, key: str, marker: str) -> set[Path]:
+        """Return key-relative directories carrying *marker*, outside skipped trees."""
+        return {rel.parent for rel, _, _ in self._scan(key) if rel.name == marker}
 
     def owned_dirs_for_key(self, key: str) -> set[Path]:
         """Return key-relative directories declared wholly overlay-owned.
@@ -132,17 +184,7 @@ class SourceStack:
         the destination, so the exclusion does not flip granularity as files
         come and go.
         """
-        owned: set[Path] = set()
-        for src in self._config.sources:
-            if key in src.ignore_keys:
-                continue
-            key_dir = src.path / key
-            if not key_dir.is_dir():
-                continue
-            for marker in key_dir.rglob(OWN_MARKER):
-                if marker.is_file():
-                    owned.add(marker.parent.relative_to(key_dir))
-        return owned
+        return self._marker_dirs(key, OWN_MARKER)
 
     def copy_dirs_for_key(self, key: str) -> set[Path]:
         """Return key-relative directories whose files materialise as copies.
@@ -152,17 +194,7 @@ class SourceStack:
         lands, not of which source happens to provide it. `Path(".")` means
         the whole key.
         """
-        dirs: set[Path] = set()
-        for src in self._config.sources:
-            if key in src.ignore_keys:
-                continue
-            key_dir = src.path / key
-            if not key_dir.is_dir():
-                continue
-            for marker in key_dir.rglob(COPY_MARKER):
-                if marker.is_file():
-                    dirs.add(marker.parent.relative_to(key_dir))
-        return dirs
+        return self._marker_dirs(key, COPY_MARKER)
 
     def resolve_partial(
         self,

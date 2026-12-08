@@ -76,6 +76,10 @@ _home   = "~"
 _claude = "~/.config/claude"
 ```
 
+### Keeping a tree in the source: `.overlay-skip`
+
+Nothing at or under a source directory carrying an empty `.overlay-skip` file materialises: `apply` provides no file there, a prune removes links already placed, and the watcher watches only the directory's top level. The marker applies whichever source provides the file and never materialises. An overlay set's `exp.local/` carries one, so experiments and their untracked `runs/` output stay in the source.
+
 ## 4. Day-to-day workflow
 
 The files in an overlay repo, `<source>/<key>`, are the authoritative copy for humans to read and edit. Live destinations are symlinks pointing at `<overlay>/_rendered/<key>`, and agents read and edit the overlay through them, unaware of their origin. The rendered tree mirrors the source structure one level lower, at `<source>/<key>`, which eases inspection, but it is machine-generated.

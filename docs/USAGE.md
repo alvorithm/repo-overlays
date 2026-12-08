@@ -27,6 +27,7 @@ Compose personal/team-authored Markdown guidance for AI agents (and humans readi
 - **Data**: `<key>/data.toml` in any source. A key carrying one is *data-active*: its `.mo` templates render with full Mustache (variables `{{name}}`, sections `{{#list}}…{{/list}}`, inverted `{{^x}}`, raw `{{{x}}}`) against the parsed TOML. A key without one resolves only `{{>partial}}`, comments, and set-delimiter tags, and passes every other `{{…}}` through verbatim. The file resolves like a partial — first source in stack order wins, whole file, never merged, privacy-checked — and is never materialised. List-of-table values get `first`/`last` booleans injected (reserved keys) so templates can join items with commas.
 - **Skeleton**: `_template/` in any source. A key skeleton rather than an overlay key: `repo-overlay init` instantiates it into `<source>/<key>/` for a destination, substituting `{{key}}`, `{{slug}}`, `{{dest}}` and `{{remote}}` in paths and bodies and leaving every other tag for `apply`. Per source, and instantiated for *every* key `init` touches, so it holds only what that source would own for any repo (§5).
 - **Copy marker**: An empty `.overlay-copy` file in a source directory. Every file at or under that directory materialises as a regular-file copy instead of a symlink (§3). A declaration, never materialised.
+- **Skip marker**: An empty `.overlay-skip` file in a source directory. Nothing at or under that directory materialises (§3). A declaration, never materialised.
 - **Live file**: The file at the destination that the agent reads/writes: a symlink, or a regular-file copy under a copy marker.
 - **Drifted file**: A live file no longer matches a fresh render of its source.
 
@@ -127,6 +128,16 @@ missing: <path>        the copy is gone, or something replaced it
 edited-copy: <path>    edited since the last apply, which has not run since
 stale: <path>          the source changed and nothing re-applied
 ```
+
+### Keeping a tree in the source: `.overlay-skip`
+
+Nothing at or under a source directory that carries an empty `.overlay-skip` file materialises. `apply` provides no file there, so a prune removes any link an earlier apply placed, and no exclude line names the tree. The watcher watches the directory at its top level only: adding or removing the marker re-applies, and writes deeper in the tree never wake it. The marker applies whichever source provides the file, as `.overlay-own` and `.overlay-copy` do, and it never materialises.
+
+```
+~/Overlays/penpot-docs/penpot/exp.local/.overlay-skip
+```
+
+An overlay set's `exp.local/` carries one: the root holds experiments and their untracked `runs/` output, and both stay in the source.
 
 ## 4. Day-to-day workflow
 

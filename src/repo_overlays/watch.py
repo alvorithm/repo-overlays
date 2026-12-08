@@ -10,6 +10,7 @@ from .apply import apply_all
 from .config import DROP_IN_DIR, AppConfig, TOP_LEVEL_CONFIG, drop_in_dir
 from .events import record
 from .manifest import COPY_TMP_SUFFIX, MANIFEST_FILENAME
+from .sources import is_skipped_dir
 
 
 # Events that should trigger a re-apply.
@@ -89,6 +90,10 @@ def _collect_watch_paths(
     def _add_tree(root: Path, depth: int | None = _UNBOUNDED) -> None:
         if not root.is_dir() or _should_ignore(str(root)):
             return
+        # A skipped directory is watched at its top level only: adding or
+        # removing its marker still re-applies, its output tree never does.
+        if is_skipped_dir(root):
+            depth = _TOP_LEVEL_ONLY
         paths.append((root, depth))
         if depth is _UNBOUNDED or depth > 0:
             for child in root.iterdir():
@@ -136,6 +141,8 @@ def _watch_tree(
     """
     if _should_ignore(str(root)) or not root.is_dir():
         return 0
+    if is_skipped_dir(root):
+        budget = _TOP_LEVEL_ONLY
     try:
         wd = inotify.add_watch(str(root), _WATCH_FLAGS)
     except OSError:
