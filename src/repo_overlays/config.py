@@ -1,4 +1,4 @@
-"""Load and validate top-level + per-source configuration."""
+"""Load and validate top-level, drop-in, and per-source configuration."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 TOP_LEVEL_CONFIG = Path("~/.config/repo-overlays/config.toml")
+DROP_IN_DIR = "config.d"
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,8 @@ class SourceConfig:
     #: worktree of it. `None` on every source resolving to its registered tree,
     #: so a caller that must name the registered path asks for this first.
     registered_path: Path | None = None
+    #: The config file that declared this source: the top-level file or a drop-in.
+    origin: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -134,11 +137,50 @@ def _load_source_config(source_path: Path) -> tuple[list[Path], dict[str, Path],
     return watched_roots, targets, _load_ignore_keys(source_path, data)
 
 
+def drop_in_dir(top_config: Path) -> Path:
+    """Return the drop-in directory beside *top_config*."""
+    return top_config.expanduser().parent / DROP_IN_DIR
+
+
+def _read_drop_ins(directory: Path) -> list[tuple[Path, list[dict]]]:
+    """Return `(file, source entries)` for every `*.toml` drop-in, in name order.
+
+    A missing directory means no drop-ins. Each file may hold `[[sources]]`
+    entries and nothing else, so a typo in a key cannot look like a harmless
+    ignored setting. A symlink is followed like any other file.
+    """
+    if not directory.is_dir():
+        return []
+    blocks: list[tuple[Path, list[dict]]] = []
+    for path in sorted(directory.glob("*.toml")):
+        if not path.is_file():
+            continue  # a directory or a dangling symlink is not a drop-in
+        try:
+            with path.open("rb") as f:
+                data = tomllib.load(f)
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"Config drop-in {path} is not valid TOML: {exc}") from exc
+        extra = [key for key in data if key != "sources"]
+        if extra:
+            raise ValueError(
+                f"Config drop-in {path} declares top-level key {extra[0]!r}; "
+                "a drop-in may hold [[sources]] entries only"
+            )
+        blocks.append((path, data.get("sources", [])))
+    return blocks
+
+
 def load_config(top_config: Path | None = None) -> AppConfig:
-    """Return AppConfig from top-level config.toml.
+    """Return AppConfig from top-level config.toml and its drop-ins.
 
     Falls back gracefully when no top-level config exists (single-source mode
     using AGENT_OVERLAY_ROOT or the hardcoded default).
+
+    Sources of every `*.toml` file in the `config.d/` directory beside the
+    top-level file stack after the top-level sources, in name order. The
+    directory is optional, so a published config can stay the whole story on a
+    machine that needs no local source. A repeated source name or resolved path
+    is refused, naming both files.
 
     A source the caller is standing in a worktree of resolves to that worktree
     rather than to its registered path, so a second session can render and read
@@ -152,27 +194,45 @@ def load_config(top_config: Path | None = None) -> AppConfig:
     with cfg_path.open("rb") as f:
         data = tomllib.load(f)
 
+    blocks: list[tuple[Path, list[dict]]] = [(cfg_path, data.get("sources", []))]
+    blocks.extend(_read_drop_ins(drop_in_dir(cfg_path)))
+
     sources: list[SourceConfig] = []
-    entries = data.get("sources", [])
-    redirect = _worktree_redirect() if entries else None
-    for entry in entries:
-        src_path = _expand(entry["path"])
-        registered_path = None
-        if redirect is not None and src_path == redirect[0]:
-            registered_path, src_path = src_path, redirect[1]
-        watched_roots, targets, ignore_keys = _load_source_config(src_path)
-        sources.append(
-            SourceConfig(
-                name=entry["name"],
-                path=src_path,
-                private=entry.get("private", False),
-                remote=entry.get("remote"),
-                watched_roots=watched_roots,
-                targets=targets,
-                ignore_keys=ignore_keys,
-                registered_path=registered_path,
+    declared: list[tuple[str, Path, Path]] = []  # (name, resolved path, origin)
+    redirect = _worktree_redirect() if any(entries for _p, entries in blocks) else None
+    for origin, entries in blocks:
+        for entry in entries:
+            name = entry["name"]
+            src_path = _expand(entry["path"])
+            for earlier_name, earlier_path, earlier_origin in declared:
+                if earlier_name == name:
+                    raise ValueError(
+                        f"Source name {name!r} in {origin} repeats the source "
+                        f"declared in {earlier_origin}"
+                    )
+                if earlier_path == src_path:
+                    raise ValueError(
+                        f"Source path {src_path} in {origin} repeats the source "
+                        f"declared in {earlier_origin}"
+                    )
+            declared.append((name, src_path, origin))
+            registered_path = None
+            if redirect is not None and src_path == redirect[0]:
+                registered_path, src_path = src_path, redirect[1]
+            watched_roots, targets, ignore_keys = _load_source_config(src_path)
+            sources.append(
+                SourceConfig(
+                    name=name,
+                    path=src_path,
+                    private=entry.get("private", False),
+                    remote=entry.get("remote"),
+                    watched_roots=watched_roots,
+                    targets=targets,
+                    ignore_keys=ignore_keys,
+                    registered_path=registered_path,
+                    origin=origin,
+                )
             )
-        )
 
     config = AppConfig(
         sources=sources, adopt_exclude=list(data.get("adopt_exclude", [])), path=cfg_path

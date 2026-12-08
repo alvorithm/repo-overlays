@@ -130,6 +130,8 @@ def cmd_config(args: argparse.Namespace) -> int:
     for src in config.sources:
         priv = " [private]" if src.private else ""
         print(f"  {src.name}{priv}: {src.path}")
+        if src.origin is not None:
+            print(f"    declared in {src.origin}")
         if src.registered_path is not None:
             print(f"    worktree of {src.registered_path}, which config.toml registers")
         for k, v in src.targets.items():

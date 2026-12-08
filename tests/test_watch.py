@@ -329,3 +329,97 @@ def test_a_changed_config_reaches_the_next_apply(
 
     assert applied == [["old"], ["new"]]
     assert _Ino.closed, "the watch set is rebuilt from the new config"
+
+
+# ── drop-ins beside the top-level config ─────────────────────────────────
+
+
+def test_the_drop_in_directory_is_watched(tmp: Path) -> None:
+    """The directory beside the config file is watched, so its files wake the daemon."""
+    from repo_overlays.watch import _TOP_LEVEL_ONLY, _collect_watch_paths
+
+    cfg = tmp / "config.toml"
+    cfg.write_text("")
+    drop_ins = tmp / "config.d"
+    drop_ins.mkdir()
+
+    got = dict(_collect_watch_paths(AppConfig(sources=[]), config_path=cfg))
+
+    assert got[drop_ins] == _TOP_LEVEL_ONLY
+
+
+def test_a_config_directory_created_after_startup_is_watched(tmp: Path) -> None:
+    """A config.d/ that appears later gets a watch, so its first drop-in counts."""
+    from repo_overlays.watch import (
+        _IN_CREATE,
+        _IN_ISDIR,
+        _TOP_LEVEL_ONLY,
+        _watch_drop_in_dir,
+    )
+
+    cfg = tmp / "config.toml"
+    cfg.write_text("")
+    (tmp / "config.d").mkdir()  # the event follows the on-disk mkdir
+    wd_paths: dict[int, Path] = {1: tmp}
+    wd_budget: dict[int, int | None] = {1: _TOP_LEVEL_ONLY}
+    ino = _Inotify()
+
+    added = _watch_drop_in_dir(
+        _Event(1, _IN_CREATE | _IN_ISDIR, 0, "config.d"), wd_paths, wd_budget, ino, cfg
+    )
+
+    assert added is True
+    assert (tmp / "config.d") in wd_paths.values()
+
+
+def test_a_changed_drop_in_reaches_the_next_apply(
+    tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The apply a drop-in edit triggers runs with the edited source set.
+
+    A drop-in is read beside the top-level file, so its own event has to carry
+    the reload the top-level file's event carries.
+    """
+    import repo_overlays.watch as w
+
+    cfg = tmp / "config.toml"
+    cfg.write_text("")
+    drop_ins = tmp / "config.d"
+    drop_ins.mkdir()
+    drop_in = drop_ins / "extra.toml"
+    drop_in.write_text("# no sources yet\n")
+    old = AppConfig(sources=[SourceConfig(name="old", path=make_source(tmp, "old"))])
+    extra = SourceConfig(name="extra", path=make_source(tmp, "extra"))
+    new = AppConfig(sources=[*old.sources, extra])
+    applied: list[list[str]] = []
+    monkeypatch.setattr(w, "apply_all", lambda c: applied.append([s.name for s in c.sources]))
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(w.time, "monotonic", lambda: float(next(clock)))
+
+    def edit_drop_in() -> list:
+        drop_in.write_text("[[sources]]\nname = \"extra\"\npath = \"x\"\n")
+        return [_Event(2, 0x8, 0, "extra.toml")]
+
+    reads = iter([edit_drop_in, lambda: []])
+
+    class _Ino(_Inotify):
+        closed = False
+
+        def read(self, timeout: int | None = None) -> list:
+            step = next(reads, None)
+            if step is None:
+                raise KeyboardInterrupt
+            return step()
+
+        def close(self) -> None:
+            type(self).closed = True
+
+    module = types.ModuleType("inotify_simple")
+    module.INotify = _Ino  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "inotify_simple", module)
+
+    with pytest.raises(KeyboardInterrupt):
+        watch(old, reload=lambda: new, config_path=cfg)
+
+    assert applied == [["old"], ["old", "extra"]]
+    assert _Ino.closed, "the watch set is rebuilt from the new config"

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .apply import apply_all
-from .config import AppConfig, TOP_LEVEL_CONFIG
+from .config import DROP_IN_DIR, AppConfig, TOP_LEVEL_CONFIG, drop_in_dir
 from .events import record
 from .manifest import COPY_TMP_SUFFIX, MANIFEST_FILENAME
 
@@ -75,7 +75,9 @@ def _should_ignore(path: str) -> bool:
     )
 
 
-def _collect_watch_paths(config: AppConfig) -> list[tuple[Path, int | None]]:
+def _collect_watch_paths(
+    config: AppConfig, config_path: Path = TOP_LEVEL_CONFIG
+) -> list[tuple[Path, int | None]]:
     """Return every directory to watch, each with its remaining descent budget.
 
     The budget is how deep a directory created *later* may still be watched
@@ -107,9 +109,12 @@ def _collect_watch_paths(config: AppConfig) -> list[tuple[Path, int | None]]:
     for root in config.all_watched_roots:
         if root.is_dir():
             paths.append((root, _TOP_LEVEL_ONLY))
-    top = TOP_LEVEL_CONFIG.expanduser()
+    top = config_path.expanduser()
     if top.exists():
         paths.append((top.parent, _TOP_LEVEL_ONLY))
+        drop_ins = drop_in_dir(top)
+        if drop_ins.is_dir():
+            paths.append((drop_ins, _TOP_LEVEL_ONLY))
     return paths
 
 
@@ -185,6 +190,32 @@ def _watch_created_dir(
     return added > 0
 
 
+def _watch_drop_in_dir(
+    event,
+    wd_paths: dict[int, Path],
+    wd_budget: dict[int, int | None],
+    inotify,
+    config_path: Path,
+) -> bool:
+    """Watch `config.d/` when it appears after startup, so its files count.
+
+    The directory that holds the top-level config is watched at its top level
+    only, so `_watch_created_dir` rightly refuses to descend into anything
+    created there. The drop-in directory is the one exception: without a watch
+    on it, creating `config.d/` and writing a drop-in fires no event that
+    reaches the config.
+    """
+    if not (event.mask & _IN_ISDIR) or not (event.mask & (_IN_CREATE | _IN_MOVED_TO)):
+        return False
+    if event.name != DROP_IN_DIR:
+        return False
+    parent = wd_paths.get(event.wd)
+    if parent is None or parent != config_path.expanduser().parent:
+        return False
+    added = _watch_tree(parent / event.name, _TOP_LEVEL_ONLY, wd_paths, wd_budget, inotify)
+    return added > 0
+
+
 def _note_rename(event, wd_paths: dict[int, Path], pending: dict[int, Path]) -> None:
     """Record a completed directory rename to the event log.
 
@@ -215,11 +246,31 @@ def _stamp(path: Path) -> tuple[int, int] | None:
     return (st.st_mtime_ns, st.st_size)
 
 
-def _register(inotify, config: AppConfig) -> tuple[dict[int, Path], dict[int, int | None]]:
+def _config_stamp(config_path: Path) -> tuple:
+    """Return the identity of the loaded config set: the top-level file and its drop-ins.
+
+    A drop-in's own (mtime, size) changes when its contents change, which the
+    directory's mtime does not, and the name in the tuple changes when a file
+    is renamed, added, or removed.
+    """
+    top = config_path.expanduser()
+    drop_ins = []
+    directory = drop_in_dir(top)
+    if directory.is_dir():
+        for path in sorted(directory.glob("*.toml")):
+            stamp = _stamp(path)
+            if stamp is not None:
+                drop_ins.append((path.name, stamp))
+    return (_stamp(top), tuple(drop_ins))
+
+
+def _register(
+    inotify, config: AppConfig, config_path: Path = TOP_LEVEL_CONFIG
+) -> tuple[dict[int, Path], dict[int, int | None]]:
     """Add a watch on every directory *config* names; return the wd maps."""
     wd_paths: dict[int, Path] = {}
     wd_budget: dict[int, int | None] = {}
-    for path, budget in _collect_watch_paths(config):
+    for path, budget in _collect_watch_paths(config, config_path):
         try:
             # Raw mask, not a library constant: inotify_simple ≥2.0 moved
             # ALL_EVENTS from `flags` to `masks`, and _WATCH_FLAGS is the
@@ -245,11 +296,11 @@ def watch(
 
     With ``once=True``: apply once and exit (for systemd ExecStart).
 
-    With *reload*, a change to *config_path* is read before the apply it
-    triggers, and the watch set is rebuilt from the new config. Applying with
-    the config the daemon started with would prune every link of a source
-    added or renamed since: the manifest names a source the stale config does
-    not know, so its links look orphaned.
+    With *reload*, a change to *config_path* or to a drop-in beside it is read
+    before the apply it triggers, and the watch set is rebuilt from the new
+    config. Applying with the config the daemon started with would prune every
+    link of a source added or renamed since: the manifest names a source the
+    stale config does not know, so its links look orphaned.
     """
     apply_all(config)
     if once:
@@ -262,9 +313,10 @@ def watch(
             "inotify_simple is required for watch mode: uv add inotify-simple"
         )
 
+    config_path = config_path.expanduser().absolute()
     inotify = inotify_simple.INotify()
-    wd_paths, wd_budget = _register(inotify, config)
-    stamp = _stamp(config_path)
+    wd_paths, wd_budget = _register(inotify, config, config_path)
+    stamp = _config_stamp(config_path)
 
     pending = False
     last_event_t = 0.0
@@ -276,6 +328,7 @@ def watch(
         for e in events:
             _note_rename(e, wd_paths, pending_moves)
             watched_more |= _watch_created_dir(e, wd_paths, wd_budget, inotify)
+            watched_more |= _watch_drop_in_dir(e, wd_paths, wd_budget, inotify, config_path)
         if events:
             # A directory tree that appears in one go keeps re-arming the
             # debounce as its subdirectories are caught up, so the apply lands
@@ -287,11 +340,11 @@ def watch(
 
         if pending and (time.monotonic() - last_event_t) >= _DEBOUNCE_S:
             pending = False
-            if reload is not None and _stamp(config_path) != stamp:
-                stamp = _stamp(config_path)
+            if reload is not None and _config_stamp(config_path) != stamp:
+                stamp = _config_stamp(config_path)
                 config = reload()
                 inotify.close()
                 inotify = inotify_simple.INotify()
-                wd_paths, wd_budget = _register(inotify, config)
+                wd_paths, wd_budget = _register(inotify, config, config_path)
                 pending_moves.clear()
             apply_all(config)

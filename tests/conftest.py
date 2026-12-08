@@ -55,8 +55,8 @@ def make_source(
     return src
 
 
-def make_top_config(root: Path, sources: list[dict]) -> Path:
-    """Create ~/.config/repo-overlays/config.toml equivalent in root."""
+def render_sources(sources: list[dict]) -> str:
+    """Render source dicts as the `[[sources]]` blocks of a config file."""
     lines = []
     for s in sources:
         lines.append("[[sources]]")
@@ -67,6 +67,11 @@ def make_top_config(root: Path, sources: list[dict]) -> Path:
         if s.get("remote"):
             lines.append(f'remote = "{s["remote"]}"')
         lines.append("")
+    return "\n".join(lines)
+
+
+def make_top_config(root: Path, sources: list[dict]) -> Path:
+    """Create ~/.config/repo-overlays/config.toml equivalent in root."""
     cfg = root / "top_config.toml"
-    cfg.write_text("\n".join(lines))
+    cfg.write_text(render_sources(sources))
     return cfg
