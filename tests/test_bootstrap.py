@@ -7,8 +7,9 @@ and exits 0; multi-source and --source restriction; worktree resolves to the
 repo's key; a new key defaults to the bare remote repo name and --key overrides
 it while a fixed target keeps its own and an unreachable one is refused; the
 skeleton can seed the .overlay-own and data.toml declarations; an opted-out
-destination keeps its key dir but no links; unresolvable target errors; and
-`status --unmanaged` surfaces bare repos without touching the default output.
+destination gets nothing; unresolvable target errors; and `status --unmanaged`
+surfaces bare repos without touching the default output, leaving out an
+opted-out repo and a separate git directory.
 """
 
 from __future__ import annotations
@@ -428,18 +429,28 @@ def test_init_refuses_a_key_the_resolver_cannot_reach(tmp: Path, capsys) -> None
     assert "myproject" in err  # names the candidates that would have worked
 
 
-def test_init_seeds_an_opted_out_destination_without_materialising(tmp: Path) -> None:
-    """`.repo-overlays-skip` is deliberate: seed the key dir, skip apply, exit 0."""
-    src = make_source(tmp, "personal")
-    _template(src, "AGENTS.md", "for {{key}}\n")
+def test_init_creates_nothing_for_an_opted_out_destination(tmp: Path, capsys) -> None:
+    """`.repo-overlays-skip` is deliberate: no key dir in any source, one line, exit 0."""
+    personal = make_source(tmp, "personal")
+    team = make_source(tmp, "team")
+    _template(personal, "AGENTS.md", "for {{key}}\n")
+    _template(team, "CLAUDE.md", "for {{key}}\n")
 
     project = tmp / "myproject"
     _git_init(project)
     (project / SKIP_FILENAME).touch()
-    config = _config(SourceConfig(name="personal", path=src, private=True))
+    config = _config(
+        SourceConfig(name="personal", path=personal, private=True),
+        SourceConfig(name="team", path=team),
+    )
 
-    assert bootstrap(project, config, write=True) == 0
-    assert (src / "myproject" / "AGENTS.md").is_file()
+    for write in (False, True):
+        assert bootstrap(project, config, write=write) == 0
+        out = capsys.readouterr().out
+        assert out.count("\n") == 1
+        assert SKIP_FILENAME in out
+    assert not (personal / "myproject").exists()
+    assert not (team / "myproject").exists()
     assert not (project / "AGENTS.md").exists()
 
 
@@ -468,7 +479,7 @@ def test_status_unmanaged_lists_bare_repos_only_behind_the_flag(tmp: Path, capsy
     # --unmanaged: the bare repo is listed (and only it), exit 1.
     rc_flag = cmd_status(argparse.Namespace(config=str(top_cfg), path=None, unmanaged=True))
     out = capsys.readouterr().out
-    assert f"unmanaged: {watched / 'orphan'}" in out
+    assert f"unmanaged: {watched / 'orphan'} -> repo-overlay init {watched / 'orphan'}" in out
     assert "keyed" not in out
     assert rc_flag == 1
 
@@ -486,3 +497,45 @@ def test_unmanaged_destinations_direct(tmp: Path) -> None:
     names = {p.name for p in unmanaged_destinations(config)}
     assert "orphan" in names
     assert "keyed" not in names
+
+
+def test_unmanaged_destinations_leaves_out_an_opted_out_repo(tmp: Path) -> None:
+    watched = tmp / "Code"
+    src = make_source(tmp, "personal", watched_roots=[str(watched)])
+    _git_init(watched / "declined")
+    (watched / "declined" / SKIP_FILENAME).touch()
+    _git_init(watched / "orphan")
+
+    config = _config(SourceConfig(name="personal", path=src, watched_roots=[watched]))
+    assert unmanaged_destinations(config) == [watched / "orphan"]
+
+
+def test_a_separate_git_dir_is_never_a_destination(tmp: Path) -> None:
+    """Neither the worktree list nor the `.git` walk yields a path with no work tree."""
+    from repo_overlays.resolve import iter_all_destinations
+
+    watched = tmp / "Code"
+    watched.mkdir()
+    # Route one: git lists the separate git dir as the work tree's main work tree.
+    git_dir = tmp / "gitdirs" / "worktree.git"
+    git_dir.parent.mkdir()
+    subprocess.run(
+        ["git", "init", "--separate-git-dir", str(git_dir), str(watched / "worktree")],
+        check=True, capture_output=True,
+    )
+    # Route two: a directory under the watched root holds only the git dir of a
+    # work tree elsewhere, whose files it therefore lacks.
+    elsewhere = tmp / "elsewhere"
+    (watched / "holder").mkdir()
+    subprocess.run(
+        ["git", "init", "--separate-git-dir", str(watched / "holder" / ".git"), str(elsewhere)],
+        check=True, capture_output=True,
+    )
+    (elsewhere / "README.md").write_text("r\n")
+    _git(elsewhere, "add", "README.md")
+    _git(elsewhere, "commit", "-m", "init")
+
+    src = make_source(tmp, "personal")
+    config = _config(SourceConfig(name="personal", path=src, watched_roots=[watched]))
+    dests = {d for _, d, _ in iter_all_destinations(config)}
+    assert dests == {watched / "worktree"}

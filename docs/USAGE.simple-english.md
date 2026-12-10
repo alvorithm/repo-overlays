@@ -304,11 +304,17 @@ repo-overlay init <path> --key beadpot --write   # force the key name
 | dry-run   | 0    | nothing to create | the key is already fully bootstrapped                                                           |
 | dry-run   | 1    | work pending      | at least one template file is missing                                                           |
 | `--write` | 0    | success           | files created, or no file needed. The destination applied cleanly                               |
+| either    | 0    | opted out         | the destination has `.repo-overlays-skip`. `init` creates nothing                               |
 | either    | 2    | error             | the destination is unresolvable (not a git repo, no target match), or the trailing apply failed |
 
 `--write` **never** exits 1, so a chain such as `repo-overlay init X --write && <next step>` works. A successful write is a success, exactly as with `apply`. Exit 1 from a dry-run means "work pending", which is the convention that `status` also uses. A non-zero dry-run is therefore a to-do list and not a failure.
 
-**Discovery.** `repo-overlay status --unmanaged` also lists the git repos under the watched roots that no key covers. Each line carries the `init` command that corrects the omission.
+**Discovery.** `repo-overlay status --unmanaged` also lists the git repos under the watched roots that no key covers. Each line carries the `init` command that corrects the omission. The list does not show a repo that has `.repo-overlays-skip` (§ 7 *Excluding one destination*).
+
+The list also does not show a separate git directory, because such a directory has no work tree. This applies to two cases:
+
+- The git directory of a work tree that `git init --separate-git-dir` made.
+- A directory that contains only such a `.git`, when the files that it tracks are in a work tree at a different location.
 
 The flag is **off by default on purpose**. The scheduled drift digest consumes `status` and treats every line as an issue. An unconditional list of every bare repo turns the daily signal into a permanent nag. Run the flag on demand. The digest does not pass it.
 
@@ -573,6 +579,8 @@ A worktree needs no key of its own. The bare-remote-repo-name candidate resolves
 An empty `.repo-overlays-skip` file at the root of a destination excludes that destination.
 
 CAUTION: If you create `.repo-overlays-skip` at a destination, the next apply withdraws everything installed there. The apply removes the recorded links, deletes the manifest and drops the `info/exclude` block. `apply` skips that destination from then on.
+
+`repo-overlay status --unmanaged` does not list a destination that has the file. `repo-overlay init` creates no file for that destination in a source. `init` prints one `skip:` line that names the file, and exits 0 in the two modes.
 
 The decision lives next to the checkout that it applies to, which is what a worktree needs. `ignore_keys` and `.overlay-ignore` are the counterpart on the source side. They exclude a *key* and not a destination.
 

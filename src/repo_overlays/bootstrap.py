@@ -18,13 +18,15 @@ source provides yet: there the default is the bare git remote repo name
 and ``--key`` overrides it. Fixed targets keep their own key. A ``--key`` the
 resolver could never reach for that destination (neither its remote slug, nor
 its basename, nor its bare repo name) is refused before anything is written:
-the key dir would be dead weight no ``apply`` would ever look at.
+the key dir would be dead weight no ``apply`` would ever look at. A
+destination carrying ``.repo-overlays-skip`` opted out on purpose: ``init``
+creates nothing for it and says so in one line.
 
 Exit codes split by mode. A dry-run follows the ``status`` contract: 0 =
 nothing to create, 1 = files would be created, 2 or more = error. ``--write``
 is a mutating command like ``apply``: 0 on success whether or not it created
 anything, 2 when the destination is unresolvable or the trailing apply fails.
-It never returns 1.
+It never returns 1. An opted-out destination exits 0 in both modes.
 """
 
 from __future__ import annotations
@@ -133,10 +135,10 @@ def bootstrap(
     ≥2 = error), so a caller can tell whether a bootstrap is needed.
     ``write=True`` is a mutating command like ``apply``: it creates the absent
     files, never clobbering an existing one, applies the destination so it is
-    live immediately (skipping that step for a destination carrying
-    ``.repo-overlays-skip``, which opted out on purpose), and returns 0 on
-    success (whether or not anything was created) or 2 on error. It never
-    returns 1.
+    live immediately, and returns 0 on success (whether or not anything was
+    created) or 2 on error. It never returns 1. A destination carrying
+    ``.repo-overlays-skip`` opted out on purpose: in either mode nothing is
+    created, one line names the marker, and the return is 0.
 
     Args:
         path: Destination path to bootstrap; resolved to its overlay key.
@@ -162,6 +164,9 @@ def bootstrap(
         return 2
 
     resolved_key, dest_root, is_fixed = resolved
+    if _is_opted_out(dest_root):
+        print(f"skip: {dest_root} ({SKIP_FILENAME} at the destination): nothing to create")
+        return 0
     project_keys = _collect_project_keys(config)
     remote_slug, remote_repo = _git_remote_candidates(dest_root)
     if key is None:
@@ -240,10 +245,6 @@ def bootstrap(
 
     # Mutating run: apply unconditionally, so an already populated key dir is
     # still materialised into the destination.
-    if _is_opted_out(dest_root):
-        # The destination opted out on purpose; the key dir is still the point.
-        print(f"  skip:   apply ({SKIP_FILENAME} at the destination)")
-        return 0
     if not apply_one(dest_root, config):
         print(
             f"error: nothing materialised at {dest_root} (init wrote key {key}): "
@@ -258,7 +259,8 @@ def unmanaged_destinations(config: AppConfig) -> list[Path]:
     """Return git repos under watched roots whose key no source provides.
 
     These are the repos ``init`` exists for: discovered by ``iter_all_destinations``
-    but skipped by ``apply`` because nothing contributes their key.
+    but skipped by ``apply`` because nothing contributes their key. A repo
+    carrying ``.repo-overlays-skip`` declined coverage, so it is left out.
     """
     from .apply import _contributing_sources
     from .resolve import iter_all_destinations
@@ -267,6 +269,6 @@ def unmanaged_destinations(config: AppConfig) -> list[Path]:
     for key, dest_root, is_fixed in iter_all_destinations(config):
         if is_fixed:
             continue
-        if not _contributing_sources(key, config):
+        if not _contributing_sources(key, config) and not _is_opted_out(dest_root):
             out.append(dest_root)
     return out

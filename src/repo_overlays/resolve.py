@@ -116,12 +116,32 @@ def resolve_key_dest(
 _MAX_SEARCH_DEPTH = 4
 
 
+def _is_work_tree(path: Path) -> bool:
+    """True if git answers that *path* is inside a work tree.
+
+    A directory holding a ``.git`` entry is answered without a subprocess: git
+    treats it as a work tree. The answer matters for a path that holds none,
+    such as a separate git directory (``git init --separate-git-dir``), which
+    ``git worktree list`` names as its own main work tree although it holds
+    only an object store.
+    """
+    if (path / ".git").exists():
+        return True
+    result = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip() == "true"
+
+
 def _linked_worktrees(toplevel: Path) -> list[Path]:
-    """Return the linked worktrees of the repo at *toplevel* (git's own list).
+    """Return the work trees of the repo at *toplevel* (git's own list).
 
     Asking git is both exhaustive and O(1) in filesystem work: worktrees are
     registered in the common dir, so they are found wherever they live — inside
-    the repo, under a watched root, or anywhere else on disk.
+    the repo, under a watched root, or anywhere else on disk. A listed path that
+    is not a work tree (:func:`_is_work_tree`) is left out.
     """
     result = subprocess.run(
         ["git", "-C", str(toplevel), "worktree", "list", "--porcelain"],
@@ -130,11 +150,33 @@ def _linked_worktrees(toplevel: Path) -> list[Path]:
     )
     if result.returncode != 0:
         return []
-    return [
+    listed = (
         Path(line[len("worktree ") :].strip())
         for line in result.stdout.splitlines()
         if line.startswith("worktree ")
-    ]
+    )
+    return [p for p in listed if _is_work_tree(p)]
+
+
+def _holds_only_a_git_dir_of_files_elsewhere(root: Path, children: list[Path]) -> bool:
+    """True if *root* holds only a ``.git`` directory whose HEAD names files.
+
+    Such a ``.git`` is the separate git directory of a work tree elsewhere
+    (``git init --separate-git-dir <root>/.git <work tree>``): every file it
+    tracks is absent from *root*, and git, which records the work tree only in
+    the work tree's own ``.git`` file, still answers that *root* is one. A fresh
+    repository holding only ``.git``, with no commit or an empty one, cannot be
+    told apart from that git directory before its first file, so it stays a
+    destination.
+    """
+    if len(children) != 1 or not children[0].is_dir():
+        return False
+    result = subprocess.run(
+        ["git", "-C", str(root), "ls-tree", "--name-only", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def _iter_repo_roots(root: Path, depth: int = _MAX_SEARCH_DEPTH) -> Iterator[Path]:
@@ -143,7 +185,9 @@ def _iter_repo_roots(root: Path, depth: int = _MAX_SEARCH_DEPTH) -> Iterator[Pat
     Descent stops at a repository: its worktrees come from
     :func:`_linked_worktrees`, so there is no reason to walk (potentially
     enormous) working trees.  This is what keeps discovery off ``node_modules``
-    and friends.
+    and friends. A directory that holds nothing but the git directory of a
+    work tree elsewhere is no repository root
+    (:func:`_holds_only_a_git_dir_of_files_elsewhere`).
     """
     if depth < 0 or not root.is_dir():
         return
@@ -152,7 +196,8 @@ def _iter_repo_roots(root: Path, depth: int = _MAX_SEARCH_DEPTH) -> Iterator[Pat
     except OSError:
         return
     if any(c.name == ".git" for c in children):
-        yield root
+        if not _holds_only_a_git_dir_of_files_elsewhere(root, children):
+            yield root
         return
     for child in children:
         if child.is_dir() and not child.is_symlink() and not child.name.startswith("."):

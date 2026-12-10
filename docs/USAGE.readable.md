@@ -240,11 +240,12 @@ repo-overlay init <path> --key beadpot --write   # force the key name
 | dry-run   | 0    | nothing to create | the key is already fully bootstrapped                                                    |
 | dry-run   | 1    | work pending      | at least one template file is missing                                                    |
 | `--write` | 0    | success           | files created, or none needed; the destination applied cleanly                           |
+| either    | 0    | opted out         | the destination carries `.repo-overlays-skip`, so nothing is created                     |
 | either    | 2    | error             | destination unresolvable (not a git repo, no target match), or the trailing apply failed |
 
 `--write` **never** exits 1, so the chain `repo-overlay init X --write && <next step>` works: a successful write is a success, exactly as with `apply`. Dry-run exit 1 means "work pending", the same convention `status` uses, so a non-zero dry-run is a to-do list rather than a failure.
 
-**Discovery.** `repo-overlay status --unmanaged` additionally lists git repos under the watched roots that no key covers, each with the `init` command to fix the repo. The flag is **off by default on purpose**: the scheduled drift digest consumes `status` and treats any line as an issue, so surfacing every bare repo unconditionally would turn the daily signal into a permanent nag. Run the flag on demand; the digest never passes the flag.
+**Discovery.** `repo-overlay status --unmanaged` additionally lists git repos under the watched roots that no key covers, each with the `init` command to fix the repo. The flag is **off by default on purpose**: the scheduled drift digest consumes `status` and treats any line as an issue, so surfacing every bare repo unconditionally would turn the daily signal into a permanent nag. Run the flag on demand; the digest never passes the flag. The list leaves out a repo that carries `.repo-overlays-skip` (§ 7 *Excluding one destination*). The list also never names a separate git directory, because a separate git directory holds no work tree. Two kinds are left out: the git directory of a work tree made with `git init --separate-git-dir`, and a directory that holds nothing but such a `.git` while the tracked files live in a work tree elsewhere.
 
 **Fresh-clone recipe.** For a repo that no source covers yet:
 
@@ -487,6 +488,8 @@ A worktree needs no key of its own: the bare-remote-repo-name candidate resolves
 ### Excluding one destination
 
 An empty `.repo-overlays-skip` file at a destination's root opts that destination out. On the next apply, anything already installed there is withdrawn: recorded links removed, manifest deleted, `info/exclude` block dropped. repo-overlays skips the destination from then on. The decision lives next to the checkout the decision applies to, and per-checkout placement is what a worktree needs. `ignore_keys` and `.overlay-ignore` are the source-side counterpart, and they exclude a *key*, not a destination.
+
+`repo-overlay status --unmanaged` does not list a destination that opted out, and `repo-overlay init` creates nothing for that destination in any source. `init` prints one `skip:` line that names the marker, and exits 0 in both modes.
 
 ### Git-dir destinations (`dot_git/…`)
 
